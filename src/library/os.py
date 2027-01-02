@@ -372,7 +372,7 @@ class _Popen:
         none: list[str] = []
         reads = mode == "r"
         self._process = __process_start(none, command, "", none, False, 0 if reads else 1, 1 if reads else 0, 0)
-        self._file = TextIOWrapper(__process_file(self._process, 1 if reads else 0), "<pipe>", mode, "utf-8")
+        self._file = TextIOWrapper(__process_file(self._process, 1 if reads else 0, "utf-8", "strict"), "<pipe>", mode, "utf-8")
 
     def read(self, size=-1, /):
         return self._file.read(size)

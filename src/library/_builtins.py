@@ -54,6 +54,27 @@ def _power(base, exponent):
     return base ** exponent
 
 
+# range(...) in a loop, with numbers that can need more than 64 bits
+def _count(*bounds):
+    start, step = 0, 1
+    if len(bounds) == 1:
+        stop = bounds[0]
+    elif len(bounds) == 2:
+        start, stop = bounds
+    else:
+        start, stop, step = bounds
+    if step == 0:
+        raise ValueError("range() arg 3 must not be zero")
+    if step > 0:
+        while start < stop:
+            yield start
+            start += step
+    else:
+        while start > stop:
+            yield start
+            start += step
+
+
 # {**first, **second} and first | second
 def _merge(first, second):
     result = {}
@@ -173,6 +194,109 @@ def _zip_rows(rows):
     return _zip_columns(columns)
 
 
+# zip(*rows, strict=strict)
+def _zip_rows_strict(rows, strict):
+    columns = list(rows)
+    if not strict:
+        for row in _zip_rows(columns):
+            yield row
+        return
+    for row in columns:
+        if not isinstance(row, (list, tuple, str)):
+            for values in _zip_iterators_strict([iter(row) for row in columns]):
+                yield values
+            return
+    for row in _zip_columns(columns):
+        yield row
+    sizes = [_size(row) for row in columns]
+    if sizes:
+        least = min(sizes)
+        # The first row that ends stops the others, which were asked before.
+        _check_strict([size > least for size in sizes])
+
+
+# zip(a, b, strict=strict)
+def _zip_two(a, b, strict):
+    if isinstance(a, (list, tuple, str)) and isinstance(b, (list, tuple, str)):
+        for row in zip(a, b):
+            yield row
+        if strict and len(a) != len(b):
+            _check_strict([len(a) > len(b), len(b) > len(a)])
+        return
+    first, second = iter(a), iter(b)
+    for x in first:
+        try:
+            y = next(second)
+        except StopIteration:
+            if strict:
+                _check_strict([True, False])
+            return
+        yield x, y
+    if strict:
+        for y in second:
+            _check_strict([False, True])
+
+
+def _zip_three(a, b, c, strict):
+    first, second, third = iter(a), iter(b), iter(c)
+    for x in first:
+        try:
+            y = next(second)
+        except StopIteration:
+            if strict:
+                _check_strict([True, False])
+            return
+        try:
+            z = next(third)
+        except StopIteration:
+            if strict:
+                _check_strict([True, True, False])
+            return
+        yield x, y, z
+    if strict:
+        for y in second:
+            _check_strict([False, True])
+        for z in third:
+            _check_strict([False, False, True])
+
+
+def _size(row):
+    if isinstance(row, (list, tuple, str)):
+        return len(row)
+    return 0
+
+
+def _zip_iterators_strict(columns):
+    while columns:
+        values = []
+        left = []
+        for column in columns:
+            try:
+                value = next(column)
+            except StopIteration:
+                left.append(False)
+                if len(left) > 1 and left[0]:
+                    break
+            else:
+                left.append(True)
+                values.append(value)
+                if not left[0]:
+                    break
+        if not all(left):
+            _check_strict(left)
+            return
+        yield tuple(values)
+
+
+# Which of the values of zip(..., strict=True) have another item
+def _check_strict(left):
+    for i, more in enumerate(left):
+        if more != left[0]:
+            word = "longer" if more else "shorter"
+            others = "argument 1" if i == 1 else f"arguments 1-{i}"
+            raise ValueError(f"zip() argument {i + 1} is {word} than {others}")
+
+
 def _zip_columns(columns):
     i = 0
     while columns:
@@ -278,14 +402,30 @@ def _dict_of_mapping(mapping):
 # max(*values) and min(*values)
 def _largest(values):
     items = list(values)
+    if len(items) == 1:
+        return _largest_in(items[0])
     _check_several(items, "max")
     return max(items)
 
 
 def _smallest(values):
     items = list(values)
+    if len(items) == 1:
+        return _smallest_in(items[0])
     _check_several(items, "min")
     return min(items)
+
+
+def _largest_in(value):
+    if isinstance(value, (list, tuple, str, dict, set, frozenset)):
+        return max(value)
+    raise TypeError(f"'{type(value).__name__}' object is not iterable")
+
+
+def _smallest_in(value):
+    if isinstance(value, (list, tuple, str, dict, set, frozenset)):
+        return min(value)
+    raise TypeError(f"'{type(value).__name__}' object is not iterable")
 
 
 # max(*values, key=key) and min(*values, key=key)
@@ -353,6 +493,17 @@ def _pow_values(*values):
 
 
 # divmod(*values)
+def _str_values(*values):
+    if len(values) == 0:
+        return ""
+    if len(values) == 1:
+        return str(values[0])
+    if len(values) > 3:
+        raise TypeError(f"str() takes at most 3 arguments ({len(values)} given)")
+    # All values of a list have the same type, and only bytes could be decoded.
+    raise TypeError(f"decoding to str: need a bytes-like object, {type(values[0]).__name__} found")
+
+
 def _divmod_values(*values):
     if len(values) != 2:
         raise TypeError(f"divmod expected 2 arguments, got {len(values)}")
@@ -413,6 +564,11 @@ def _enumerate_values(*values):
 
 
 # list(*values) and so on, where there can be no value
+# The items of an object, for a loop over a value that can also be something else
+def _listed(items):
+    return [item for item in items]
+
+
 def _list_values(*values):
     _check_at_most_one(values, "list")
     return list(values[0]) if values else []
@@ -688,6 +844,27 @@ def _traceback_or_none(error):
     return _traceback_of(error)
 
 
+def _is_instance_of_any(value, classes):
+    for wanted in classes:
+        if isinstance(value, wanted):
+            return True
+    return False
+
+
+def _is_subclass_of_any(kind, classes):
+    for wanted in classes:
+        if issubclass(kind, wanted):
+            return True
+    return False
+
+
+# For __exit__
+def _class_or_none(error):
+    if error is None:
+        return None
+    return type(error)
+
+
 def _with_traceback(error, trace):
     if trace is None:
         __error_set_trace(error, b"")
@@ -724,6 +901,34 @@ def _notes_or(error, other):
     return notes
 
 
+# The attributes of an ImportError, which only failed imports have here
+def _import_name(error):
+    text = str(error)
+    if text.startswith("No module named '"):
+        return text.split("'")[1]
+    if text.startswith("cannot import name '") and "' from '" in text:
+        return text.split("'")[3]
+    return None
+
+
+def _import_text(error):
+    return str(error)
+
+
+def _import_name_from(error):
+    text = str(error)
+    if text.startswith("cannot import name '"):
+        return text.split("'")[1]
+    return None
+
+
+def _import_path(error):
+    text = str(error)
+    if text.startswith("cannot import name '") and text.endswith(")") and not text.endswith(" (unknown location)"):
+        return text[text.find("' (") + 3:-1]
+    return None
+
+
 # sum() of objects
 def _add_up(items, start=0):
     total = None
@@ -742,8 +947,63 @@ def _abs(a):
     return abs(a)
 
 
+def _arranged(found, order, names):
+    _arrange(found, order, names)
+    return found
+
+
 def _arrange(found, order, names):
     for mark in order or "":
         name = names.get(mark)
         if name is not None and name in found:
             found[name] = found.pop(name)
+
+
+# An order of lists whose items have none
+def _order_lists(a, b, sign):
+    for x, y in zip(a, b):
+        if x != y:
+            raise TypeError(f"'{sign}' not supported between instances of '{type(x).__name__}' and '{type(y).__name__}'")
+    if sign == "<":
+        return len(a) < len(b)
+    if sign == "<=":
+        return len(a) <= len(b)
+    if sign == ">":
+        return len(a) > len(b)
+    return len(a) >= len(b)
+
+
+# ---- Asynchronous generators ----
+
+
+async def _async_next(items):
+    return __async_next(items)
+
+
+async def _async_next_or(items, default):
+    try:
+        return await items.__anext__()
+    except StopAsyncIteration:
+        return default
+
+
+async def _async_send(items, value):
+    return __async_send(items, value)
+
+
+async def _async_throw(items, error):
+    return __async_throw(items, error)
+
+
+async def _async_close(items):
+    __async_close(items)
+
+
+# `async for` over an object with __anext__
+async def _async_items(items):
+    while True:
+        try:
+            item = await items.__anext__()
+        except StopAsyncIteration:
+            return
+        yield item

@@ -1,0 +1,29 @@
+made
+del a ['b']
+del b ['c']
+del c ['a']
+6
+0
+closed [1, 2, 3]
+False
+True
+back x
+back y
+2 x True
+2
+True
+False
+(2000, 10, 10)
+scoped captured
+del captured []
+del local ['local']
+2
+enter 1
+in
+exit 1
+enter 2
+in 2
+exit 2
+del ctx 2
+after with
+del ctx 1

@@ -55,7 +55,10 @@ pub fn is_hidden(name: &str) -> bool {
 /// Stands for the default of a field that needs more than a constant.
 pub const MISSING: &str = "_Missing¦dataclasses";
 
+/// Before the name of the variable with the default of a field, if it is not constant.
+pub(crate) const DEFAULT: &str = "_dataclass_default_";
 const ABC: &str = "ABC¦abc";
+const ABC_META: &str = "ABCMeta¦abc";
 
 /// What is known about a class.
 #[derive(Default, Clone)]
@@ -189,12 +192,15 @@ impl Walker<'_> {
                 scope.insert(def.name.clone(), full.clone());
             }
         }
+        let mut is_abstract = false;
         for (name, pos) in &mut def.bases {
             if let Some(class) = name.strip_prefix(METACLASS) {
-                if self.resolve(class).as_deref() != Some("ABCMeta¦abc") {
-                    return err(*pos, "metaclasses other than ABCMeta are not supported yet");
+                match self.resolve(class) {
+                    Some(known) if known == ABC_META => *name = class.into(),
+                    // See `semantic::metaclasses`.
+                    Some(known) => is_abstract = self.info(&known).is_some_and(|info| self.derives(info, ABC_META)),
+                    None => return err(*pos, format!("the metaclass '{class}' must be a class of the program that derives from 'type'")),
                 }
-                *name = class.into();
             }
         }
         self.cached_properties(def, &format!("{}_{}", def.name, pos.line), pos)?;
@@ -217,6 +223,9 @@ impl Walker<'_> {
         let place = Place { path, title, unique: format!("{}_{}", def.name, pos.line), pos };
         let mut info = Info { bases: def.bases.iter().filter_map(|(name, _)| self.resolve(name)).collect(), ..Info::default() };
         info.methods = def.body.iter().filter_map(|stmt| if let StmtKind::FunctionDef(def) = &stmt.kind { Some(def.name.clone()) } else { None }).collect();
+        if is_abstract {
+            info.bases.push(ABC.into());
+        }
         self.abstract_methods(def, &mut info);
         self.enumeration(def, &mut info, &place)?;
         self.class_decorators(def, &mut info, &place)?;
@@ -239,6 +248,10 @@ impl Walker<'_> {
             }
         }
         found
+    }
+
+    fn derives(&self, info: &Info, from: &str) -> bool {
+        info.bases.iter().any(|base| base == from || self.info(base).is_some_and(|base| self.derives(base, from)))
     }
 
     fn has_method(&self, info: &Info, name: &str) -> bool {

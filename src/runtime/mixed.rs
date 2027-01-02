@@ -155,7 +155,19 @@ pub unsafe extern "C" fn py_values_compare(first: i64, a: u64, second: i64, b: u
     }
     guard(|| {
         if op < 2 {
-            return (kinds_equal(first, a, second, b) == (op == 0)) as u8;
+            // Unlike in containers, objects are asked about themselves too.
+            let can_be_object = |kind: i64, value: u64| {
+                kind == KIND_OBJECT || kind == KIND_MIXED && value != 0 && (*(value as *const PyMixed)).kind as i64 == KIND_OBJECT
+            };
+            let equal = if can_be_object(first, a) && can_be_object(second, b) {
+                match (resolve_value(first, a), resolve_value(second, b)) {
+                    ((KIND_OBJECT, a), (KIND_OBJECT, b)) => objects_equal(a as *mut PyObject, b as *mut PyObject),
+                    ((first, a), (second, b)) => kinds_equal(first, a, second, b),
+                }
+            } else {
+                kinds_equal(first, a, second, b)
+            };
+            return (equal == (op == 0)) as u8;
         }
         if let ((KIND_SET | KIND_FROZENSET, a), (KIND_SET | KIND_FROZENSET, b)) = (resolve(first, a), resolve(second, b)) {
             let code = [PROPER_SUBSET, SUBSET, PROPER_SUPERSET, SUPERSET][op as usize - 2];
@@ -174,19 +186,38 @@ pub unsafe extern "C" fn py_list_sum_mixed(list: *const PyList, line: i64) -> *m
         // Takes over once `whole` overflows.
         let mut large = None;
         let mut float = None::<(f64, f64)>;
+        let mut total = None::<(f64, f64)>;
         for item in items(list) {
             let (kind, value) = resolve((*list).kind, *item);
+            if kind == KIND_COMPLEX && total.is_none() {
+                // From here on, the sum is complex.
+                let real = match (float.take(), large.take()) {
+                    (Some((sum, lost)), _) => if lost != 0.0 && lost.is_finite() { sum + lost } else { sum },
+                    (_, Some(sum)) => {
+                        let real = py_big_to_float(sum, line);
+                        py_big_release(sum);
+                        check_raised();
+                        real
+                    }
+                    _ => whole as f64,
+                };
+                total = Some((real, 0.0));
+            }
             let number = match kind {
+                KIND_COMPLEX => 0.0,
                 KIND_INT | KIND_BOOL => value as i64 as f64,
                 KIND_BIG => py_big_to_float(value, line),
                 KIND_FLOAT => f64::from_bits(value),
                 _ => {
-                    let sum = if float.is_some() { "float" } else { "int" };
+                    let sum = if total.is_some() { "complex" } else if float.is_some() { "float" } else { "int" };
                     let name = type_name(kind, value);
                     fail(line, &format!("TypeError: unsupported operand type(s) for +: '{sum}' and '{name}'"))
                 }
             };
-            if let (Some((sum, lost)), KIND_FLOAT) = (&mut float, kind) {
+            if let Some((real, imag)) = &mut total {
+                let (x, y) = if kind == KIND_COMPLEX { complex(value as *const PyStr) } else { (number, 0.0) };
+                (*real, *imag) = (*real + x, *imag + y);
+            } else if let (Some((sum, lost)), KIND_FLOAT) = (&mut float, kind) {
                 let next = *sum + number;
                 *lost += if sum.abs() >= number.abs() { (*sum - next) + number } else { (number - next) + *sum };
                 *sum = next;
@@ -216,6 +247,9 @@ pub unsafe extern "C" fn py_list_sum_mixed(list: *const PyList, line: i64) -> *m
                     py_big_release(item);
                 }
             }
+        }
+        if let Some(total) = total {
+            return py_mixed_new(KIND_COMPLEX, new_complex(total) as u64);
         }
         match (float, large) {
             (Some((sum, lost)), _) => {

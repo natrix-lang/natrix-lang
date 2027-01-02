@@ -890,3 +890,19 @@ impl<'a> Analyzer<'a> {
         list.expect("there are arguments")
     }
 }
+
+/// What does the same as a special method of a list, text or the like.
+pub(super) fn builtin_for(method: &str, count: usize) -> Option<&'static str> {
+    Some(match (method, count) {
+        ("__iter__", 0) => "iter",
+        ("__next__", 0) => "next",
+        ("__len__", 0) => "len",
+        ("__str__", 0) => "str",
+        ("__repr__", 0) => "repr",
+        ("__hash__", 0) => "hash",
+        ("__reversed__", 0) => "reversed",
+        ("__contains__", 1) => "in",
+        ("__getitem__", 1) => "[]",
+        _ => return None,
+    })
+}

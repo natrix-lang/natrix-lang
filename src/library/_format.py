@@ -7,8 +7,9 @@
 # that, the conversion, the format of the field, and whether that has fields itself.
 # `index` is -1 for fields without a number, and -2 for the text after the last field.
 class _Part:
-    def __init__(self, literal, name, index, steps, conversion, spec, problem):
+    def __init__(self, literal, field, name, index, steps, conversion, spec, problem):
         self.literal = literal
+        self.field = field
         self.name = name
         self.index = index
         self.steps = steps
@@ -57,7 +58,7 @@ def _parse(template):
             i += 1
             continue
         problem = ""
-        name = rest = conversion = spec = ""
+        field = name = rest = conversion = spec = ""
         index = -1
         if brace == "}" or i == size:
             problem = f"Single '{brace}' encountered in format string"
@@ -116,11 +117,11 @@ def _parse(template):
                     problem = problem or "Too many decimal digits in format string"
                 else:
                     index = int(name)
-        parts.append(_Part(literal, name, index, _steps(rest), conversion, spec, problem))
+        parts.append(_Part(literal, field, name, index, _steps(rest), conversion, spec, problem))
         literal = ""
         if problem:
             return parts
-    parts.append(_Part(literal, "", -2, [], "", "", ""))
+    parts.append(_Part(literal, "", "", -2, [], "", "", ""))
     return parts
 
 
@@ -209,6 +210,21 @@ def _show(value, part, at, values, names, state, depth):
     if part.is_nested:
         return format(value, _fill(_parse(part.spec), values, names, state, depth + 1))
     return format(value, part.spec)
+
+
+# The same for `string.Formatter`, without the format
+def _follow(value, steps, at):
+    if at == len(steps):
+        return value
+    kind, key, number = steps[at]
+    at += 1
+    if kind == ".":
+        return _follow(_attribute(value, key), steps, at)
+    if kind == "#":
+        return _follow(_item(value, number), steps, at)
+    if kind == "[":
+        return _follow(_item(value, key), steps, at)
+    raise ValueError(key)
 
 
 def _converted(value, conversion):

@@ -28,7 +28,7 @@ pub(super) const GENERATOR: LocalId = LocalId(u32::MAX);
 
 /// Divides every generator function into one that makes the object and one for
 /// the body, which comes after all others.
-pub(super) fn split(program: &typed::Program, functions: &mut Vec<Function>, globals: &[Ty], strings: &mut Vec<Constant>) {
+pub(super) fn split(program: &typed::Program, plan: &Plan, functions: &mut Vec<Function>, globals: &[Ty], strings: &mut Vec<Constant>) {
     for (i, source) in program.functions.iter().enumerate() {
         if source.kind == FunctionKind::Plain {
             continue;
@@ -43,10 +43,11 @@ pub(super) fn split(program: &typed::Program, functions: &mut Vec<Function>, glo
             blocks: Vec::new(),
             unwind: None,
             is_leaf: true,
+            owned: Vec::new(),
         };
         let whole = std::mem::replace(&mut functions[i], empty);
         let ret = |function: FuncId| machine_type(program.functions[function.0 as usize].ret);
-        let (resumed, places) = suspend::split(whole, globals, &ret);
+        let (resumed, places, states) = suspend::split(whole, globals, &ret);
         functions.push(resumed);
 
         let maker = &mut functions[i];
@@ -55,7 +56,15 @@ pub(super) fn split(program: &typed::Program, functions: &mut Vec<Function>, glo
             maker.registers += 1;
             Reg(maker.registers - 1)
         };
-        let description = Constant::Text(source.description.clone());
+        let mut description = source.description.clone();
+        if plan.checkpoints != Checkpoints::None {
+            // For the search for circles, see `owned_places` in the runtime.
+            let parameters = (0..source.params).map(|i| (i, parameter_kind(source, i))).filter(|(_, kind)| *kind != 0).collect();
+            let states = std::iter::once(parameters).chain(states);
+            let text = |owned: Vec<(usize, i64)>| owned.iter().map(|(place, kind)| format!("{place}:{kind}")).collect::<Vec<_>>().join(",");
+            description += &format!("\0{}", states.map(text).collect::<Vec<_>>().join(";"));
+        }
+        let description = Constant::Text(description);
         let text = strings.iter().position(|s| *s == description).unwrap_or_else(|| {
             strings.push(description);
             strings.len() - 1
@@ -64,12 +73,15 @@ pub(super) fn split(program: &typed::Program, functions: &mut Vec<Function>, glo
         let item = if let Type::Iterator(steps) = source.ret { steps.item } else { Type::None };
         out.push(Instruction::FunctionAddress { dst: args[0], function: body });
         out.push(Instruction::ConstStr { dst: args[1], value: StringId(text as u32) });
-        for (dst, value) in
-            [(args[2], places as i64), (args[3], kind(item)), (args[4], kind(source.sent())), (args[5], kind(source.result()))]
-        {
+        let which = match source.kind {
+            FunctionKind::Plain | FunctionKind::Generator => 0,
+            FunctionKind::Async => 1,
+            FunctionKind::AsyncGenerator => 2,
+        };
+        let kinds = [places as i64, kind(item), kind(source.sent()), kind(source.result()), which];
+        for (dst, value) in args[2..].iter().copied().zip(kinds) {
             out.push(Instruction::ConstInt { dst, value });
         }
-        out.push(Instruction::ConstBool { dst: args[6], value: source.kind == FunctionKind::Async });
         let object = reg();
         out.push(Instruction::CallRuntime { dst: Some(object), function: &rt::GENERATOR_NEW, args });
         for i in 0..source.params {
@@ -82,8 +94,36 @@ pub(super) fn split(program: &typed::Program, functions: &mut Vec<Function>, glo
     }
 }
 
+/// The kind of an argument as the generator gets it, or 0 if it owns nothing.
+fn parameter_kind(source: &typed::Function, index: usize) -> i64 {
+    let variable = &source.locals[index];
+    if variable.cell && index >= source.params - source.captures {
+        return CELL_KIND;
+    }
+    if variable.ty.is_heap() { kind(variable.ty) } else { 0 }
+}
+
 impl<'a> Lowering<'a> {
     // ---- The end of a function ----
+
+    /// Stops a generator, which goes on at `next`. Notes what it owns meanwhile, which
+    /// is what an error would release here.
+    fn suspend(&mut self, next: BlockId) {
+        if self.plan.checkpoints != Checkpoints::None {
+            let held = self.unwinding.held().iter().map(|(reg, ty)| (Owner::Reg(*reg), kind(*ty)));
+            let scopes = self.unwinding.scopes.iter().filter_map(|scope| match scope {
+                Scope::Owned(local, ty) if ty.is_heap() => Some((Owner::Local(*local), kind(*ty))),
+                _ => None,
+            });
+            let variables = self.source.locals.iter().enumerate().filter_map(|(i, variable)| match self.cells[i] {
+                Some(cell) => Some((Owner::Local(cell), CELL_KIND)),
+                None => variable.ty.is_heap().then(|| (Owner::Local(LocalId(i as u32)), kind(variable.ty))),
+            });
+            let owned = held.chain(scopes).chain(variables).collect();
+            self.owned.push((self.current, owned));
+        }
+        self.terminate(Terminator::Yield(next));
+    }
 
     /// Returns a value from the function. All else is released.
     pub(super) fn finish_function(&mut self, value: Reg) {
@@ -146,11 +186,34 @@ impl<'a> Lowering<'a> {
         self.runtime_line(&rt::GENERATOR_NEXT, vec![object, must], pos)
     }
 
+    /// Goes on with an asynchronous generator until it does not wait any more. `state` is
+    /// what it did so far, see `ASYNC_NEXT`. Returns whether there is a value.
+    pub(super) fn wait_for_step(&mut self, object: Reg, state: Reg, resume: &'static RuntimeFn, pos: Pos) -> Reg {
+        let latest = self.new_local(Ty::I64);
+        self.store(latest, state);
+        let (test, waits, again, done) = (self.new_block(), self.new_block(), self.new_block(), self.new_block());
+        self.enter(test);
+        let (state, waiting) = (self.load(latest), self.int(2));
+        let compare = |s: &mut Self, lhs, rhs| s.define(|dst| Instruction::IntCompare { dst, op: CompareOp::Eq, lhs, rhs });
+        let still = compare(self, state, waiting);
+        self.branch(still, waits, done);
+        self.current = waits;
+        self.suspend(again);
+        self.current = again;
+        // Errors that are raised here are passed on to it.
+        let state = self.runtime_line(resume, vec![object], pos);
+        self.store(latest, state);
+        self.terminate(Terminator::Jump(test));
+        self.current = done;
+        let (state, one) = (self.load(latest), self.int(1));
+        compare(self, state, one)
+    }
+
     /// Yields an owned value, and gives what is sent back if `used` is set.
     fn yield_value(&mut self, value: Reg, used: bool, pos: Pos) -> Reg {
         self.give_value(value);
         let next = self.new_block();
-        self.terminate(Terminator::Yield(next));
+        self.suspend(next);
         self.current = next;
         self.check_raised();
         let sent = self.source.sent();
@@ -183,7 +246,7 @@ impl<'a> Lowering<'a> {
         self.branch(more, suspended, done);
         self.current = suspended;
         // Errors that are raised here are passed on in the next round.
-        self.terminate(Terminator::Yield(header));
+        self.suspend(header);
         self.current = done;
         let result = if let Type::Task(_) = inner.ty {
             let src = self.runtime_line(&rt::TASK_RESULT, vec![object], pos);
@@ -255,11 +318,61 @@ impl<'a> Lowering<'a> {
             }
             ExprKind::Close(iterator) => {
                 let object = self.operand(iterator);
-                self.runtime_line(&rt::GENERATOR_CLOSE, vec![object.value.0], pos);
+                let line = self.int(pos.line as i64);
+                self.runtime_void(&rt::GENERATOR_CLOSE, vec![object.value.0, line]);
                 self.done(object);
                 self.int(0)
             }
-            ExprKind::Async { operation, arg } => {
+            ExprKind::Async { operation: operation @ (AsyncOp::Next | AsyncOp::Send | AsyncOp::Throw | AsyncOp::Close), arg, other } => {
+                let object = self.operand_before(arg, &other.iter().map(|other| &**other).collect::<Vec<_>>());
+                let iterator = object.value.0;
+                let Type::Iterator(steps) = arg.ty else { unreachable!("checked by the analyzer") };
+                let mut args = vec![iterator];
+                let first = match (operation, other) {
+                    (AsyncOp::Send, Some(value)) => {
+                        let src = self.expr_as(value, steps.sent);
+                        args.push(self.define(|dst| Instruction::ToItem { dst, src }));
+                        &rt::ASYNC_SEND
+                    }
+                    (AsyncOp::Throw, Some(exception)) => {
+                        args.push(self.expr(exception));
+                        &rt::ASYNC_THROW
+                    }
+                    (AsyncOp::Close, _) => &rt::ASYNC_CLOSE,
+                    _ => &rt::ASYNC_NEXT,
+                };
+                let state = self.runtime_line(first, args, pos);
+                let closes = *operation == AsyncOp::Close;
+                let has_value = self.wait_for_step(iterator, state, if closes { &rt::ASYNC_RESUME_CLOSE } else { &rt::ASYNC_RESUME }, pos);
+                if closes {
+                    self.done(object);
+                    return self.int(0);
+                }
+                let (ended, go_on) = (self.new_block(), self.new_block());
+                self.branch(has_value, go_on, ended);
+                self.current = ended;
+                let line = self.int(pos.line as i64);
+                self.runtime_void(&rt::ASYNC_ENDED, vec![line]);
+                self.failed();
+                self.current = go_on;
+                self.finish_step(object, expr.ty)
+            }
+            ExprKind::Async { operation: AsyncOp::Future, .. } => {
+                let Type::Task(result) = expr.ty else { unreachable!("checked by the analyzer") };
+                let kind = self.int(kind(*result));
+                self.runtime(&rt::ASYNC_FUTURE, vec![kind])
+            }
+            ExprKind::Async { operation: AsyncOp::Finish, arg, other } => {
+                let value = other.as_ref().expect("the library gives it");
+                let future = self.operand_before(arg, &[value]);
+                let Type::Task(result) = arg.ty else { unreachable!("checked by the analyzer") };
+                let src = self.expr_as(value, *result);
+                let item = self.define(|dst| Instruction::ToItem { dst, src });
+                self.runtime_void(&rt::ASYNC_FINISH, vec![future.value.0, item]);
+                self.done(future);
+                self.int(0)
+            }
+            ExprKind::Async { operation, arg, other } => {
                 let arg = self.operand_unless(true, arg, &[]);
                 let args = vec![arg.value.0];
                 let result = match operation {
@@ -268,10 +381,24 @@ impl<'a> Lowering<'a> {
                         let src = self.runtime_line(function, args, pos);
                         self.define(|dst| Instruction::FromItem { dst, src, ty: machine_type(expr.ty) })
                     }
-                    AsyncOp::CreateTask => self.runtime_line(&rt::ASYNC_START, args, pos),
-                    AsyncOp::Gather => self.runtime_line(&rt::ASYNC_GATHER, args, pos),
-                    AsyncOp::Sleep => self.runtime(&rt::ASYNC_SLEEP, args),
-                    AsyncOp::Done => self.runtime(&rt::TASK_DONE, args),
+                    AsyncOp::Start => self.runtime_line(&rt::ASYNC_START, args, pos),
+                    AsyncOp::Hidden => self.runtime(&rt::ASYNC_HIDDEN, args),
+                    AsyncOp::Gather => {
+                        let flag = match other {
+                            Some(flag) => self.expr(flag),
+                            None => self.bool(false),
+                        };
+                        let (kind, kinds) = match expr.ty {
+                            Type::Task(Type::Tuple(types)) => {
+                                let kinds: String = types.iter().map(|ty| kind(*ty) as u8 as char).collect();
+                                (self.int(0), self.string(&kinds))
+                            }
+                            Type::Task(list) => (self.int(kind(list.item())), self.define(|dst| Instruction::ConstNull { dst })),
+                            _ => unreachable!("checked by the analyzer"),
+                        };
+                        self.runtime_line(&rt::ASYNC_GATHER, vec![args[0], flag, kind, kinds], pos)
+                    }
+                    _ => unreachable!("handled above"),
                 };
                 self.hold((result, expr.ty));
                 self.done(arg);

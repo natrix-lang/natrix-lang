@@ -12,9 +12,12 @@ use super::generators::{GENERATOR, PLACES, STATE};
 use super::*;
 
 /// Returns the function, which takes the generator and returns whether there was
-/// a `yield`, and the number of places that it needs for variables.
-pub(super) fn split(mut function: Function, globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) -> (Function, usize) {
-    demote(&mut function, globals, ret);
+/// a `yield`, the number of places that it needs for variables, and for each `yield`
+/// the places and kinds of what the generator owns there.
+pub(super) fn split(mut function: Function, globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) -> (Function, usize, Vec<Vec<(usize, i64)>>) {
+    let variables = demote(&mut function, globals, ret);
+    let owned = std::mem::take(&mut function.owned);
+    let mut states = Vec::new();
     // The generator becomes the first variable.
     function.locals.insert(0, Ty::Ptr);
     for block in &mut function.blocks {
@@ -48,6 +51,18 @@ pub(super) fn split(mut function: Function, globals: &[Ty], ret: &dyn Fn(FuncId)
             let value = out.load(local);
             out.store_part(object, PLACES + place, value);
         }
+        // The notes are from before the first block moved.
+        let noted = if i == start.0 as usize { 0 } else { i };
+        let owned = owned.iter().find(|(block, _)| block.0 as usize == noted).map_or(&[][..], |(_, owned)| owned);
+        states.push(owned.iter().filter_map(|(owner, kind)| {
+            let local = match owner {
+                Owner::Local(local) => *local,
+                Owner::Reg(reg) => *variables.get(reg)?,
+            };
+            // The generator itself comes first.
+            let local = local.0 as usize + 1;
+            needed[local].then(|| (places[&local], *kind))
+        }).collect());
         let state = out.define(|dst| Instruction::ConstInt { dst, value: resumed.len() as i64 });
         out.store_part(object, STATE, state);
         let more = out.define(|dst| Instruction::ConstBool { dst, value: true });
@@ -99,7 +114,7 @@ pub(super) fn split(mut function: Function, globals: &[Ty], ret: &dyn Fn(FuncId)
     function.unwind = Some(unwind);
     function.params = 1;
     function.ret = Ty::Bool;
-    (function, places.len())
+    (function, places.len(), states)
 }
 
 struct Builder<'f> {
@@ -130,8 +145,8 @@ impl Builder<'_> {
     }
 }
 
-/// Gives every register that is used in another block a variable.
-fn demote(function: &mut Function, globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) {
+/// Gives every register that is used in another block a variable, and returns these.
+fn demote(function: &mut Function, globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) -> HashMap<Reg, LocalId> {
     let mut home: Vec<Option<(usize, Ty)>> = vec![None; function.registers as usize];
     for (i, block) in function.blocks.iter_mut().enumerate() {
         for instruction in &mut block.instructions {
@@ -186,6 +201,7 @@ fn demote(function: &mut Function, globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) {
         block.terminator.register().into_iter().for_each(|reg| replace(reg, &mut out));
         block.instructions = out;
     }
+    variables
 }
 
 pub(super) fn register_type(instruction: &Instruction, locals: &[Ty], globals: &[Ty], ret: &dyn Fn(FuncId) -> Ty) -> Ty {

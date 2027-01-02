@@ -35,6 +35,26 @@ impl<'a> Analyzer<'a> {
         function.strip_prefix("__").filter(|_| forwards)
     }
 
+    /// Types what the library calls with `__` in front of its name.
+    pub(super) fn library_native(&mut self, cx: &mut Context, name: &str, mut args: Vec<Expr>, pos: Pos) -> Result<Expr> {
+        if name.starts_with("async_") {
+            if let Some(done) = self.async_operation(cx, name, &mut args, pos)? {
+                return Ok(done);
+            }
+        }
+        if let ("json_extra", 1) = (name, args.len()) {
+            // Gives back its argument, which JSON values can hold from now on.
+            let mut value = args.remove(0);
+            self.soften(&mut value);
+            match value.ty.add_to_json() {
+                Some(is_new) => self.changed |= is_new,
+                None => return err(pos, format!("a function for values of JSON cannot return {} here", value.ty)),
+            }
+            return Ok(value);
+        }
+        self.native(cx, name, args, pos)
+    }
+
     /// Types the call of a runtime function by a library module.
     pub(super) fn native(&mut self, cx: &Context, name: &str, mut args: Vec<Expr>, pos: Pos) -> Result<Expr> {
         // `math.floor(x)` and others call a method if `x` is an object.
@@ -57,10 +77,16 @@ impl<'a> Analyzer<'a> {
             if let (Kind::Error, Type::Class(_) | Type::Unknown) = (kind, arg.ty) {
                 continue;
             }
+            if let (Kind::Object, Type::Class(_) | Type::Function(_) | Type::Unknown) = (kind, arg.ty) {
+                continue;
+            }
             if let (Kind::Values, Type::List(_)) | (Kind::Entries, Type::Dict(..)) = (kind, arg.ty) {
                 continue;
             }
             self.soften(arg);
+            if let (Kind::Task, Type::Task(_)) = (kind, arg.ty) {
+                continue;
+            }
             let wanted = kind.to_type();
             if let (Type::Float | Type::Str, Type::Class(class)) = (wanted, arg.ty) {
                 // Files and folders can be given as `pathlib.Path`.
@@ -96,7 +122,11 @@ impl<'a> Analyzer<'a> {
                 (wanted, ty) => return err(arg.pos, format!("this must be {wanted}, not {ty}")),
             }
         }
-        let ty = if native.ret == Kind::Error { Type::Class(self.builtin_class("BaseException")) } else { native.ret.to_type() };
+        let ty = match native.ret {
+            Kind::Error => Type::Class(self.builtin_class("BaseException")),
+            Kind::Task if name == "async_current" => native.ret.to_type().or_none(),
+            ret => ret.to_type(),
+        };
         Ok(Expr { kind: ExprKind::Native { native, args }, ty, pos })
     }
 

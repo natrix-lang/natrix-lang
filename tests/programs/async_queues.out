@@ -1,0 +1,32 @@
+put 0
+put 1
+got 0
+got 1
+put 2
+put 3
+got 2
+got 3
+put 4
+got 4
+a in
+a out
+b in
+b out
+c in
+c out
+False
+event 0
+event 1
+event 2
+enter 1
+enter 2
+leave 1
+enter 3
+leave 2
+enter 4
+leave 3
+leave 4
+[1, 2, 3]
+empty
+took 9
+[0, 1, 2]

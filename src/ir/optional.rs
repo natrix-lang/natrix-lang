@@ -20,7 +20,9 @@ const NONE_BOOL: i64 = 2;
 fn fits(from: Type, to: Type) -> bool {
     match (from, to) {
         (a, b) if a == b => true,
-        (Type::Mixed(_) | Type::Json, Type::Mixed(_) | Type::Json) => from.members().iter().all(|a| {
+        // What is in containers looks the same, see `agree`.
+        (Type::Json | Type::Nested(_), Type::Json | Type::Nested(_)) => true,
+        (Type::Mixed(_) | Type::Json | Type::Nested(_), Type::Mixed(_) | Type::Json | Type::Nested(_)) => from.members().iter().all(|a| {
             let whole = to.members().into_iter().find(|b| a.is_like(*b));
             !a.is_tuple() || whole.map_or(true, |b| fits(*a, b))
         }),
@@ -31,7 +33,7 @@ fn fits(from: Type, to: Type) -> bool {
         (Type::None, Type::Optional(b)) => b.is_heap(),
         (Type::Int | Type::Bool, Type::Big) | (Type::Big, Type::Int) => false,
         (a, Type::Optional(b)) => fits(a, *b),
-        (Type::Mixed(_) | Type::Json, _) | (_, Type::Mixed(_) | Type::Json) => false,
+        (Type::Mixed(_) | Type::Json | Type::Nested(_), _) | (_, Type::Mixed(_) | Type::Json | Type::Nested(_)) => false,
         _ => true,
     }
 }
@@ -52,6 +54,8 @@ fn agree(from: Type, to: Type) -> bool {
     match (from.some(), to.some()) {
         // A type can contain itself.
         (a, b) if a == b => true,
+        // Who shares a container must expect the same values in it.
+        (a @ (Type::Json | Type::Nested(_)), b @ (Type::Json | Type::Nested(_))) => a == b,
         (a, b) if a.is_mixed() || b.is_mixed() => {
             let others = b.members();
             a.members().iter().all(|a| others.iter().all(|b| !a.is_like(*b) || agree(*a, *b)))

@@ -1,0 +1,14 @@
+k y
+del y
+-- 1
+['y2']
+del y2
+-- 2
+del z
+-- 3
+del z2
+-- 4
+del z3
+-- 5
+del z4
+-- 6

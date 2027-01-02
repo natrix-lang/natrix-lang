@@ -130,3 +130,18 @@ def wh(n):
 print(list(wh(3)))
 g1 = (print("side", x) for x in [1])
 next(g1)
+
+
+def closing_another():
+    other = counting_up()
+    yield next(other)
+    other.close()
+    yield list(other)
+
+
+def counting_up():
+    yield 1
+    yield 2
+
+
+print(list(closing_another()))

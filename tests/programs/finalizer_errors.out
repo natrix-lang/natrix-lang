@@ -1,0 +1,41 @@
+finally
+caught 'a'
+del a
+del b
+del c
+last
+del d
+1
+finally
+saved
+del a
+del b
+del c
+cleared
+v 0
+del gy0
+v 1
+del gx
+del gy1
+after gen
+no
+bad del
+del part
+nested
+outer del
+del temp in del
+del o.x
+del o.y1
+del o.y0
+del o.z
+calls
+run 2 1
+del p2
+del p1
+del p3
+del x1
+one left
+del both
+end
+del q
+del x2

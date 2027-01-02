@@ -33,7 +33,7 @@ pub(super) enum Scope<'a> {
     /// the `try`, and `raise` in it refers to the exception from there.
     Finally { body: &'a [Stmt], frames: usize, handling: usize },
     /// The same for a call of `__exit__`.
-    Exit { call: &'a Expr, frames: usize, handling: usize },
+    Exit { call: &'a Expr, hidden: [VarRef; 3], frames: usize, handling: usize },
 }
 
 /// The targets of `continue` and `break`, and the state there.
@@ -57,10 +57,19 @@ pub(super) struct Unwinding<'a> {
     handling: Vec<LocalId>,
     /// All variables with exceptions that the runtime knows to be handled.
     tracked: HashSet<LocalId>,
+    /// The variable that the current handler gives to an exception.
+    names: HashMap<LocalId, VarRef>,
     /// The blocks made so far, by what they release and where they go.
     cleanups: HashMap<Cleanup, BlockId>,
     /// Blocks that note the line for a traceback, by where they go and the line.
     notes: HashMap<(BlockId, u32), BlockId>,
+}
+
+impl Unwinding<'_> {
+    /// The values that half-evaluated expressions own.
+    pub fn held(&self) -> &[Value] {
+        &self.held
+    }
 }
 
 /// Whether the runtime can make a value of the type `from` look like one of the
@@ -267,16 +276,20 @@ impl<'a> Lowering<'a> {
         let saved_handling = self.unwinding.handling.clone();
         while self.unwinding.scopes.len() > scopes && !self.terminated() {
             match self.unwinding.scopes.pop().expect("there are more than `scopes`") {
-                Scope::Owned(local, ty) => self.release_owned(local, ty),
+                Scope::Owned(local, ty) => {
+                    self.end_name(local);
+                    self.release_owned(local, ty);
+                }
                 Scope::Finally { body, frames, handling } => {
                     self.unwinding.frames.truncate(frames);
                     self.unwinding.handling.truncate(handling);
                     self.block(body);
                 }
-                Scope::Exit { call, frames, handling } => {
+                Scope::Exit { call, hidden, frames, handling } => {
                     self.unwinding.frames.truncate(frames);
                     self.unwinding.handling.truncate(handling);
                     self.expr(call);
+                    self.end_variables(&hidden);
                 }
             }
         }
@@ -297,7 +310,7 @@ impl<'a> Lowering<'a> {
             s.abandon(0);
         });
         if !self.terminated() {
-            self.release_variables();
+            self.release_variables(false);
             self.finish_function(value.0);
         }
     }
@@ -358,6 +371,8 @@ impl<'a> Lowering<'a> {
         let local = self.new_local(Ty::Ptr);
         self.store(local, exception);
         self.unwinding.scopes.push(Scope::Owned(local, self.exception_type()));
+        // What was in use has been released on the way here.
+        self.checkpoint();
         local
     }
 
@@ -382,6 +397,7 @@ impl<'a> Lowering<'a> {
     fn handled(&mut self, exception: LocalId, end: BlockId) {
         self.unwinding.scopes.pop();
         if !self.terminated() {
+            self.end_name(exception);
             self.release_owned(exception, self.exception_type());
             self.terminate(Terminator::Jump(end));
         }
@@ -398,6 +414,29 @@ impl<'a> Lowering<'a> {
             }
             self.goes_on();
         }
+    }
+
+    /// Ends the variable that a handler has for an exception, and so what the exception
+    /// keeps.
+    fn end_name(&mut self, exception: LocalId) {
+        if let Some(var) = self.unwinding.names.get(&exception).copied() {
+            self.end_variables(&[var]);
+        }
+    }
+
+    /// Releases what hidden variables have, if the program can tell when.
+    fn end_variables(&mut self, variables: &[VarRef]) {
+        if self.plan.checkpoints != Checkpoints::All || self.terminated() {
+            return;
+        }
+        for var in variables {
+            let ty = self.variable_type(*var);
+            if ty.is_nullable() {
+                let nothing = self.zero(Ty::Ptr);
+                self.replace(*var, (nothing, ty));
+            }
+        }
+        self.checkpoint();
     }
 
     fn assign_exception(&mut self, var: VarRef, exception: LocalId) {
@@ -469,8 +508,10 @@ impl<'a> Lowering<'a> {
                 self.current = found;
             }
             let scopes = self.unwinding.scopes.len();
+            self.unwinding.names.remove(&exception);
             if let Some(var) = handler.var {
                 self.assign_exception(var, exception);
+                self.unwinding.names.insert(exception, var);
             }
             self.unwinding.handling.push(exception);
             self.block(&handler.body);
@@ -521,9 +562,11 @@ impl<'a> Lowering<'a> {
         error: VarRef,
     ) {
         self.block(enter);
+        let Some(Stmt::Assign { var: object, .. }) = enter.first() else { unreachable!("it starts with the object") };
+        let hidden = [*object, kind, error];
         let (failed, end) = (self.new_block(), self.new_block());
         let (frames, handling) = (self.unwinding.frames.len(), self.unwinding.handling.len());
-        self.unwinding.scopes.push(Scope::Exit { call: exit, frames, handling });
+        self.unwinding.scopes.push(Scope::Exit { call: exit, hidden, frames, handling });
         self.push_frame(failed);
         self.block(body);
         self.unwinding.frames.pop();
@@ -552,6 +595,7 @@ impl<'a> Lowering<'a> {
         self.current = go_on;
         self.pass_on(exception);
         self.current = end;
+        self.end_variables(&hidden);
     }
 
     /// Stores the arguments of a builtin exception, which are held. Those in the

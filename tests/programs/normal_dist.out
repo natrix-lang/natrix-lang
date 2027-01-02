@@ -1,0 +1,9 @@
+NormalDist(mu=100.0, sigma=15.0) 100.0 100.0 100.0 15.0 225.0 2.0
+['0.0212965337', '0.9087887803', '92.13399231', '0.6994013451', '0.7388826804']
+['87.3756815', '96.19979345', '103.8002065', '112.6243185'] ['105.3539061', '70.60330008', '91.03491606']
+['-37.0470963', '-9.26234009', '-3.090232306', '-1.475791028', '0', '1.40507156', '5.612001243']
+NormalDist(mu=105.0, sigma=15.0) NormalDist(mu=101.0, sigma=17.0) NormalDist(mu=300.0, sigma=45.0) NormalDist(mu=50.0, sigma=7.5) NormalDist(mu=-100.0, sigma=15.0) NormalDist(mu=-90.0, sigma=15.0) NormalDist(mu=99.0, sigma=15.0) True False
+NormalDist(mu=3.0, sigma=2.0)
+StatisticsError p must be in the range 0.0 < p < 1.0
+StatisticsError pdf() not defined when sigma is zero
+StatisticsError sigma must be non-negative

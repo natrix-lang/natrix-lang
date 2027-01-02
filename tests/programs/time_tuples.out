@@ -1,0 +1,4 @@
+time.struct_time(tm_year=2024, tm_mon=3, tm_mday=1, tm_hour=0, tm_min=0, tm_sec=0, tm_wday=4, tm_yday=61, tm_isdst=-1)
+time.struct_time(tm_year=2024, tm_mon=12, tm_mday=31, tm_hour=23, tm_min=59, tm_sec=58, tm_wday=1, tm_yday=366, tm_isdst=-1) 366 2024 (2024, 12, 31, 23, 59, 58, 1, 366, -1)
+time.struct_time(tm_year=2023, tm_mon=12, tm_mday=31, tm_hour=19, tm_min=30, tm_sec=0, tm_wday=6, tm_yday=365, tm_isdst=0)
+2024/12/31 0

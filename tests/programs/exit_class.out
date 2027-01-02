@@ -1,0 +1,16 @@
+outside 'passes'
+True False False ValueError <class 'ValueError'>
+False False True - None
+False False False Own <class '__main__.Own'>
+outside 1
+False True False KeyError <class 'KeyError'>
+None ()
+1 (1,)
+2 (2, 'two')
+(True, True) (True, True) (False, False) (False, False) (True, True)
+[False, True]
+text too long
+list too long ()
+text too long
+list too long ()
+ab  [1, 'a', 1, 'a'] ['ab', 'ab', 'ab']

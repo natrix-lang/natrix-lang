@@ -147,7 +147,7 @@ pub unsafe extern "C" fn py_data_put_int(data: *const PyStr, at: i64, kind: i64,
 #[no_mangle]
 pub unsafe extern "C" fn py_data_put_float(data: *const PyStr, at: i64, kind: i64, value: f64, line: i64) {
     guard(|| {
-        let found = float_bytes(value, kind, line);
+        let found = float_bytes(plain_nan(value), kind, line);
         std::ptr::copy_nonoverlapping(found.as_ptr(), bytes(data).add(at as usize) as *mut u8, item_kind(kind).1);
     })
 }
@@ -183,7 +183,8 @@ pub unsafe extern "C" fn py_data_get_float(data: *const PyStr, at: i64, kind: i6
     match item_kind(kind).1 {
         2 => from_half(bits as u16),
         4 => f32::from_bits(bits as u32) as f64,
-        _ => f64::from_bits(bits),
+        // One NaN stands for None.
+        _ => f64::from_bits(if bits == NONE_FLOAT { bits + 1 } else { bits }),
     }
 }
 
@@ -673,8 +674,12 @@ pub extern "C" fn py_process_return(process: i64, which: i64, file: i64, _line: 
 
 /// The pipe to a program (0) or from it (1 and 2) as an open file.
 #[no_mangle]
-pub extern "C" fn py_process_file(process: i64, which: i64, line: i64) -> i64 {
+pub unsafe extern "C" fn py_process_file(process: i64, which: i64, encoding: *const PyStr, errors: *const PyStr, line: i64) -> i64 {
     guard(|| {
+        let codec = find_codec(text(encoding), line);
+        if !["strict", "ignore", "replace", "backslashreplace", "xmlcharrefreplace"].contains(&text(errors)) {
+            check_handler(text(errors), line);
+        }
         let it = running(process);
         #[cfg(windows)]
         fn file(from: impl Into<std::os::windows::io::OwnedHandle>) -> std::fs::File {
@@ -705,11 +710,12 @@ pub extern "C" fn py_process_file(process: i64, which: i64, line: i64) -> i64 {
             translate: true,
             ends: Ends::Any,
             line_end: if cfg!(windows) { "\r\n" } else { "\n" },
-            codec: Codec::Utf8,
-            errors: "strict".into(),
-            fresh: false,
-            unmarked: false,
-            found: Codec::Utf8,
+            codec,
+            errors: text(errors).into(),
+            // UTF-8 has no mark, unlike UTF-16.
+            fresh: codec != Codec::Utf8,
+            unmarked: codec != Codec::Utf8,
+            found: codec,
             skipped: 0,
             append: false,
             owners: 1,

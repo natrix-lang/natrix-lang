@@ -211,6 +211,8 @@ pub enum ExprKind {
     Yield(Option<Box<Expr>>),
     YieldFrom(Box<Expr>),
     Await(Box<Expr>),
+    /// What `async for` goes through, or `async with` enters.
+    Async(Box<Expr>),
     Index { base: Box<Expr>, index: Box<Expr> },
     Slice { base: Box<Expr>, lower: Option<Box<Expr>>, upper: Option<Box<Expr>>, step: Option<Box<Expr>> },
     Attribute { object: Box<Expr>, name: String },
@@ -278,6 +280,19 @@ pub enum LogicalOp {
     Or,
 }
 
+impl CompareOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CompareOp::Eq => "==",
+            CompareOp::Ne => "!=",
+            CompareOp::Lt => "<",
+            CompareOp::Le => "<=",
+            CompareOp::Gt => ">",
+            CompareOp::Ge => ">=",
+        }
+    }
+}
+
 impl BinaryOp {
     pub fn symbol(self) -> &'static str {
         match self {
@@ -332,7 +347,7 @@ impl Expr {
             ExprKind::Unary { operand: e, .. }
             | ExprKind::Attribute { object: e, .. }
             | ExprKind::Named { value: e, .. }
-            | ExprKind::Starred(e) | ExprKind::YieldFrom(e) | ExprKind::Await(e) => out.push(e),
+            | ExprKind::Starred(e) | ExprKind::YieldFrom(e) | ExprKind::Await(e) | ExprKind::Async(e) => out.push(e),
             ExprKind::Yield(e) => out.extend(e.as_deref()),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Logical { left, right, .. }
@@ -412,7 +427,7 @@ impl Expr {
             ExprKind::Unary { operand: e, .. }
             | ExprKind::Attribute { object: e, .. }
             | ExprKind::Named { value: e, .. }
-            | ExprKind::SetOf(e) | ExprKind::Starred(e) | ExprKind::YieldFrom(e) | ExprKind::Await(e) => out.push(e),
+            | ExprKind::SetOf(e) | ExprKind::Starred(e) | ExprKind::YieldFrom(e) | ExprKind::Await(e) | ExprKind::Async(e) => out.push(e),
             ExprKind::Yield(e) => out.extend(e.as_deref_mut()),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Logical { left, right, .. }
@@ -453,13 +468,17 @@ impl Expr {
         out
     }
 
-    /// Whether the expression contains one of a kind, not counting the bodies
+    /// Where the expression contains one of a kind, not counting the bodies
     /// of functions in it.
-    pub fn has(&self, test: fn(&ExprKind) -> bool) -> bool {
+    pub fn find(&self, test: fn(&ExprKind) -> bool) -> Option<Pos> {
         if let ExprKind::Lambda(def) = &self.kind {
-            return def.params.iter().filter_map(|param| param.default.as_ref()).any(|default| default.has(test));
+            return def.params.iter().filter_map(|param| param.default.as_ref()).find_map(|default| default.find(test));
         }
-        test(&self.kind) || self.children().into_iter().any(|child| child.has(test))
+        if test(&self.kind) { Some(self.pos) } else { self.children().into_iter().find_map(|child| child.find(test)) }
+    }
+
+    pub fn has(&self, test: fn(&ExprKind) -> bool) -> bool {
+        self.find(test).is_some()
     }
 }
 
@@ -468,21 +487,31 @@ impl ExprKind {
         matches!(self, ExprKind::Yield(_) | ExprKind::YieldFrom(_))
     }
 
+    /// Whether it can wait for something.
     pub fn is_await(&self) -> bool {
-        matches!(self, ExprKind::Await(_))
+        matches!(self, ExprKind::Await(_) | ExprKind::Async(_))
     }
 }
 
 impl FunctionDef {
     /// Whether `yield` makes the function a generator.
     pub fn yields(&self) -> bool {
-        fn block(body: &[Stmt]) -> bool {
-            body.iter().any(|stmt| {
+        self.has(ExprKind::is_yield)
+    }
+
+    pub fn has(&self, test: fn(&ExprKind) -> bool) -> bool {
+        self.find(test).is_some()
+    }
+
+    /// Where its own body has one of these expressions.
+    pub fn find(&self, test: fn(&ExprKind) -> bool) -> Option<Pos> {
+        fn block(body: &[Stmt], test: fn(&ExprKind) -> bool) -> Option<Pos> {
+            body.iter().find_map(|stmt| {
                 let (exprs, blocks) = stmt.parts();
-                exprs.into_iter().any(|expr| expr.has(ExprKind::is_yield)) || blocks.into_iter().any(block)
+                exprs.into_iter().find_map(|expr| expr.find(test)).or_else(|| blocks.into_iter().find_map(|body| block(body, test)))
             })
         }
-        block(&self.body)
+        block(&self.body, test)
     }
 }
 

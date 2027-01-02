@@ -163,7 +163,12 @@ pub unsafe extern "C" fn py_str_encode(
 
 #[no_mangle]
 pub unsafe extern "C" fn py_bytes_hex(s: *const PyStr) -> *const PyStr {
-    new_str(&raw(s).iter().map(|byte| format!("{byte:02x}")).collect::<String>())
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let bytes = raw(s);
+    let mut out = Vec::with_capacity(2 * bytes.len());
+    out.extend(bytes.iter().flat_map(|byte| [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]]));
+    // SAFETY: these are all ASCII.
+    new_str(std::str::from_utf8_unchecked(&out))
 }
 
 #[no_mangle]

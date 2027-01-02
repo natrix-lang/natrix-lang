@@ -16,13 +16,13 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 
 /// The symbol that the runtime calls to start the program.
-const ENTRY: &str = "py_main";
+pub const ENTRY: &str = "py_main";
 
 /// The symbol for the function that a module for CPython offers.
 const EXPORTED: &str = "py_call";
 
 /// Holds the pending exception, see `py_raised` in the runtime.
-const RAISED: &str = "py_raised";
+pub const RAISED: &str = "py_raised";
 
 mod hash {
     include!("../runtime/hash.rs");

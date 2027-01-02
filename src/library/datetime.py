@@ -393,7 +393,51 @@ class timedelta:
         return text
 
 
-class timezone:
+class tzinfo:
+    def utcoffset(self, dt, /):
+        raise NotImplementedError("a tzinfo subclass must implement utcoffset()")
+
+    def tzname(self, dt, /):
+        raise NotImplementedError("a tzinfo subclass must implement tzname()")
+
+    def dst(self, dt, /):
+        raise NotImplementedError("a tzinfo subclass must implement dst()")
+
+    def fromutc(self, dt, /):
+        # As the documentation describes it
+        offset = dt.utcoffset()
+        summer = dt.dst()
+        if offset is None:
+            raise ValueError("fromutc() requires a non-None utcoffset() result")
+        if summer is None:
+            raise ValueError("fromutc() requires a non-None dst() result")
+        standard = offset - summer
+        if standard:
+            dt = dt + standard
+            summer = dt.dst()
+            if summer is None:
+                raise ValueError("fromutc(): dt.dst gave inconsistent results; cannot convert")
+        return dt + summer
+
+    # What the other classes call. Offsets are microseconds here.
+    def _at(self, dt):
+        offset = self.utcoffset(dt)
+        if offset is None:
+            return None
+        us = offset._us()
+        if not -_DAY_US < us < _DAY_US:
+            raise ValueError("offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24).")
+        return us
+
+    def _local(self, us):
+        return self.fromutc(_from_us(us, self))
+
+    def _is_unclear(self, dt):
+        # Whether the offset depends on `fold`
+        return self._at(dt.replace(fold=0)) != self._at(dt.replace(fold=1))
+
+
+class timezone(tzinfo):
     def __init__(self, offset, name=None):
         us = offset._us()
         if not -_DAY_US < us < _DAY_US:
@@ -416,6 +460,18 @@ class timezone:
 
     def dst(self, dt, /):
         return None
+
+    def fromutc(self, dt, /):
+        return dt + timedelta(0, 0, self._offset)
+
+    def _at(self, dt):
+        return self._offset
+
+    def _local(self, us):
+        return _from_us(us + self._offset, self)
+
+    def _is_unclear(self, dt):
+        return False
 
     def __eq__(self, other):
         return isinstance(other, timezone) and self._offset == other._offset
@@ -533,6 +589,14 @@ class date:
     def isoweekday(self):
         return self.weekday() + 1
 
+    def timetuple(self):
+        return self._tuple(0, 0, 0, -1)
+
+    def _tuple(self, hour, minute, second, summer):
+        from time import struct_time
+        year, month, day = self.year, self.month, self.day
+        return struct_time((year, month, day, hour, minute, second, self.weekday(), _day_of_year(year, month, day), summer))
+
     def isocalendar(self):
         year, week, day = _iso_week(self.toordinal(), self._year)
         return IsoCalendarDate(year, week, day)
@@ -607,13 +671,16 @@ class date:
 
 
 class time:
-    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None):
+    def __init__(self, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0):
         _check_time(hour, minute, second, microsecond)
         self._hour = hour
         self._minute = minute
         self._second = second
         self._microsecond = microsecond
         self._tzinfo = tzinfo
+        if fold and fold != 1:
+            raise ValueError("fold must be either 0 or 1")
+        self._fold = fold
 
     @property
     def hour(self):
@@ -635,6 +702,10 @@ class time:
     def tzinfo(self):
         return self._tzinfo
 
+    @property
+    def fold(self):
+        return self._fold
+
     @staticmethod
     def fromisoformat(text, /):
         hour, minute, second, us, zone = _read_time(text[1:] if text.startswith("T") else text, text)
@@ -645,7 +716,7 @@ class time:
 
     def _offset(self):
         zone = self._tzinfo
-        return None if zone is None else zone._offset
+        return None if zone is None else zone._at(None)
 
     def utcoffset(self):
         zone = self._tzinfo
@@ -653,7 +724,11 @@ class time:
 
     def tzname(self):
         zone = self._tzinfo
-        return None if zone is None else zone._text()
+        return None if zone is None else zone.tzname(None)
+
+    def dst(self):
+        zone = self._tzinfo
+        return None if zone is None else zone.dst(None)
 
     def isoformat(self, timespec="auto"):
         text = _time_text(self._hour, self._minute, self._second, self._microsecond, timespec)
@@ -667,15 +742,17 @@ class time:
     def __format__(self, spec):
         return self.strftime(spec) if spec else str(self)
 
-    def replace(self, hour=None, minute=None, second=None, microsecond=None, tzinfo=True):
+    def replace(self, hour=None, minute=None, second=None, microsecond=None, tzinfo=True, *, fold=None):
         if isinstance(tzinfo, bool):
             return time(self._hour if hour is None else hour, self._minute if minute is None else minute,
                         self._second if second is None else second,
-                        self._microsecond if microsecond is None else microsecond, self._tzinfo)
+                        self._microsecond if microsecond is None else microsecond, self._tzinfo,
+                        fold=self._fold if fold is None else fold)
         else:
             return time(self._hour if hour is None else hour, self._minute if minute is None else minute,
                         self._second if second is None else second,
-                        self._microsecond if microsecond is None else microsecond, tzinfo)
+                        self._microsecond if microsecond is None else microsecond, tzinfo,
+                        fold=self._fold if fold is None else fold)
 
     def _order(self, other):
         a, b = self._offset(), other._offset()
@@ -713,13 +790,15 @@ class time:
             text += f", {self._second}"
         if self._microsecond:
             text += f", {self._microsecond}"
+        if self._fold:
+            text += ", fold=1"
         if self._tzinfo is not None:
             text += f", tzinfo={self._tzinfo!r}"
         return text + ")"
 
 
 class datetime(date):
-    def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None):
+    def __init__(self, year, month, day, hour=0, minute=0, second=0, microsecond=0, tzinfo=None, *, fold=0):
         if not __is_datetime(year, month, day, hour, minute, second, microsecond):
             _check_date(year, month, day)
             _check_time(hour, minute, second, microsecond)
@@ -731,6 +810,9 @@ class datetime(date):
         self._second = second
         self._microsecond = microsecond
         self._tzinfo = tzinfo
+        if fold and fold != 1:
+            raise ValueError("fold must be either 0 or 1")
+        self._fold = fold
 
     @property
     def hour(self):
@@ -752,13 +834,17 @@ class datetime(date):
     def tzinfo(self):
         return self._tzinfo
 
+    @property
+    def fold(self):
+        return self._fold
+
     @staticmethod
     def now(tz=None):
         us = __time_time_ns() // 1000
         if tz is None:
             return _from_us(us + __time_zone_offset(us // 1000000) * 1000000, None)
         else:
-            return _from_us(us + tz._offset, tz)
+            return tz._local(us)
 
     @staticmethod
     def today():
@@ -774,7 +860,7 @@ class datetime(date):
         if tz is None:
             return _from_us(us + __time_zone_offset(us // 1000000) * 1000000, None)
         else:
-            return _from_us(us + tz._offset, tz)
+            return tz._local(us)
 
     @staticmethod
     def utcfromtimestamp(timestamp, /):
@@ -793,10 +879,10 @@ class datetime(date):
     def combine(date, time, tzinfo=True):
         if isinstance(tzinfo, bool):
             return datetime(date._year, date._month, date._day, time._hour, time._minute, time._second,
-                            time._microsecond, time._tzinfo)
+                            time._microsecond, time._tzinfo, fold=time._fold)
         else:
             return datetime(date._year, date._month, date._day, time._hour, time._minute, time._second,
-                            time._microsecond, tzinfo)
+                            time._microsecond, tzinfo, fold=time._fold)
 
     @staticmethod
     def fromisoformat(text, /):
@@ -816,10 +902,10 @@ class datetime(date):
         return _new_date(self._year, self._month, self._day)
 
     def time(self):
-        return _new_time(self._hour, self._minute, self._second, self._microsecond, None)
+        return _new_time(self._hour, self._minute, self._second, self._microsecond, None, self._fold)
 
     def timetz(self):
-        return _new_time(self._hour, self._minute, self._second, self._microsecond, self._tzinfo)
+        return _new_time(self._hour, self._minute, self._second, self._microsecond, self._tzinfo, self._fold)
 
     def _us(self):
         # Since the start of 1970, as if this was in UTC.
@@ -828,15 +914,19 @@ class datetime(date):
 
     def _offset(self):
         zone = self._tzinfo
-        return None if zone is None else zone._offset
+        return None if zone is None else zone._at(self)
 
     def utcoffset(self):
         zone = self._tzinfo
-        return None if zone is None else zone.utcoffset(None)
+        return None if zone is None else zone.utcoffset(self)
 
     def tzname(self):
         zone = self._tzinfo
-        return None if zone is None else zone._text()
+        return None if zone is None else zone.tzname(self)
+
+    def dst(self):
+        zone = self._tzinfo
+        return None if zone is None else zone.dst(self)
 
     def _utc(self):
         # Microseconds since the start of 1970. Without a time zone, this is local time.
@@ -850,7 +940,7 @@ class datetime(date):
         u1 = t - a
         b = __time_zone_offset(u1)
         if u1 + b == t:
-            u2 = u1 - 86400
+            u2 = u1 + 86400 if self._fold else u1 - 86400
             b = __time_zone_offset(u2) if u2 >= 0 else a
             if a == b:
                 return u1 * 1000000 + self._microsecond
@@ -859,13 +949,22 @@ class datetime(date):
             return u2 * 1000000 + self._microsecond
         if u1 + __time_zone_offset(u1) == t:
             return u1 * 1000000 + self._microsecond
-        return max(u1, u2) * 1000000 + self._microsecond
+        return (min(u1, u2) if self._fold else max(u1, u2)) * 1000000 + self._microsecond
+
+    def timetuple(self):
+        summer = self.dst()
+        return self._tuple(self.hour, self.minute, self.second, -1 if summer is None else 1 if summer else 0)
+
+    def utctimetuple(self):
+        offset = self.utcoffset()
+        then = self if offset is None else self.replace(tzinfo=None) - offset
+        return then._tuple(then.hour, then.minute, then.second, 0)
 
     def timestamp(self):
         return self._utc() / 1000000
 
     def astimezone(self, tz):
-        return _from_us(self._utc() + tz._offset, tz)
+        return tz._local(self._utc())
 
     def isoformat(self, sep="T", timespec="auto"):
         clock = _time_text(self._hour, self._minute, self._second, self._microsecond, timespec)
@@ -878,13 +977,14 @@ class datetime(date):
                          self._microsecond, self._offset(), self.tzname() or "")
 
     def replace(self, year=None, month=None, day=None, hour=None, minute=None, second=None, microsecond=None,
-                tzinfo=True):
+                tzinfo=True, *, fold=None):
         new = datetime(self._year if year is None else year, self._month if month is None else month,
                        self._day if day is None else day, self._hour if hour is None else hour,
                        self._minute if minute is None else minute, self._second if second is None else second,
                        self._microsecond if microsecond is None else microsecond, self._tzinfo)
         if not isinstance(tzinfo, bool):
             new._tzinfo = tzinfo
+        new._fold = self._fold if fold is None else fold
         return new
 
     def __add__(self, other):
@@ -895,6 +995,8 @@ class datetime(date):
 
     def __sub__(self, other):
         if isinstance(other, datetime):
+            if self._tzinfo is other._tzinfo:
+                return timedelta(0, 0, self._us() - other._us())
             a, b = self._offset(), other._offset()
             if (a is None) != (b is None):
                 raise TypeError("can't subtract offset-naive and offset-aware datetimes")
@@ -906,6 +1008,8 @@ class datetime(date):
 
     def _order(self, other, op):
         if isinstance(other, datetime):
+            if self._tzinfo is other._tzinfo:
+                return self._us() - other._us()
             a, b = self._offset(), other._offset()
             if (a is None) != (b is None):
                 raise TypeError("can't compare offset-naive and offset-aware datetimes")
@@ -915,12 +1019,18 @@ class datetime(date):
 
     def __eq__(self, other):
         if isinstance(other, datetime):
-            return (self._offset() is None) == (other._offset() is None) and self._order(other, "==") == 0
+            zone, second = self._tzinfo, other._tzinfo
+            if zone is not second:
+                if (self._offset() is None) != (other._offset() is None):
+                    return False
+                if zone is not None and zone._is_unclear(self) or second is not None and second._is_unclear(other):
+                    return False
+            return self._order(other, "==") == 0
         else:
             return False
 
     def __hash__(self):
-        return hash(self._us() - (self._offset() or 0))
+        return hash(self._us() - ((self.replace(fold=0) if self._fold else self)._offset() or 0))
 
     def __str__(self):
         return self.isoformat(" ")
@@ -931,6 +1041,8 @@ class datetime(date):
             text += f", {self._second}"
         if self._microsecond:
             text += f", {self._microsecond}"
+        if self._fold:
+            text += ", fold=1"
         if self._tzinfo is not None:
             text += f", tzinfo={self._tzinfo!r}"
         return text + ")"
@@ -940,8 +1052,8 @@ def _new_date(year, month, day):
     return date(year, month, day)
 
 
-def _new_time(hour, minute, second, microsecond, tzinfo):
-    return time(hour, minute, second, microsecond, tzinfo)
+def _new_time(hour, minute, second, microsecond, tzinfo, fold):
+    return time(hour, minute, second, microsecond, tzinfo, fold=fold)
 
 
 def _from_us(us, tzinfo):

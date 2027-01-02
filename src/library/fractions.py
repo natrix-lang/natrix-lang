@@ -281,6 +281,8 @@ class Fraction:
     def __hash__(self):
         # The same as of an equal integer or float.
         modulus = 2**61 - 1
+        if self.denominator == 1:
+            return hash(self.numerator)
         if self.denominator % modulus == 0:
             result = 314159
         else:

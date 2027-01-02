@@ -1,0 +1,26 @@
+['a0', 'b0', 'a1', 'b1', 'a2', 'b end', 'a end']
+1
+caught ('why',) True
+['in0', 'in1', "in cancelled ('why',)", 'in end', 'parent sees True']
+survived False 1 0
+['ignored']
+['outer TimeoutError() CancelledError']
+True []
+gather cancelled
+['x0', 'y0', 'x cancelled ()', 'x end', 'y cancelled ()', 'y end']
+exception raises
+Result is not set.
+KeyError('k') KeyError('k')
+invalid invalid state
+outer False
+s
+['left0', 'left1', 'left cancelled ()', 'left end']
+exit 3
+t 
+(RuntimeError('body'),) ['left cancelled ()', 'left end']
+RuntimeError Lock is not acquired.
+ValueError BoundedSemaphore released too many times
+full 1 True 1
+put timed out 1
+a True
+shut

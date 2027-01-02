@@ -1,0 +1,5 @@
+2024-01-05 12:00:00+01:00 2024-07-05 12:00:00+02:00 182 days, 0:00:00 WINTER SUMMER 1:00:00 1 WINTER
+2024-07-05 14:00:00+02:00 2024-01-05 11:00:00+00:00 True True
+True True 2024-01-01 00:00:00 datetime.datetime(2024, 1, 1, 0, 0, fold=1) 1
+1 datetime.time(1, 2, fold=1) 1
+a tzinfo subclass must implement utcoffset()

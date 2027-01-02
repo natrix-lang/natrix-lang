@@ -892,12 +892,14 @@ pub unsafe extern "C" fn py_big_release(word: u64) {
 }
 
 /// `rule` says what happens if a number does not fit into 64 bits: 0 is an
-/// OverflowError, 1 takes the nearest one that does, and 2 is an IndexError.
+/// OverflowError, 1 takes the nearest one that does, 2 is an IndexError, and 3 is the
+/// OverflowError of a repetition.
 #[no_mangle]
 pub unsafe extern "C" fn py_big_to_int(word: u64, rule: i64, line: i64) -> i64 {
     match big_as_int(word) {
         Some(value) => value,
         None if rule == 1 => if big(word).negative { i64::MIN } else { i64::MAX },
+        None if rule == 3 => raise(line, "OverflowError: cannot fit 'int' into an index-sized integer"),
         None if rule == 2 => raise(line, "IndexError: cannot fit 'int' into an index-sized integer"),
         None => raise(line, "OverflowError: Python int too large to convert to C ssize_t"),
     }

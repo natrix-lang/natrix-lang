@@ -19,25 +19,29 @@ mod bigint;
 mod builtins;
 mod bytes;
 mod calls;
+mod class_variables;
 mod classes;
 mod complex;
 mod functions;
+mod equality;
 mod exceptions;
 mod generators;
 pub(crate) mod library;
 mod matching;
 mod mixed;
+pub mod nested;
 pub mod optional;
 mod scopes;
 mod sets;
+mod metaclasses;
 mod special;
+mod supers;
 mod text;
 pub mod typed;
 
-use crate::error::{err, plain, unversioned, qualified, with_module, CompileError, Pos, Result, ASYNCIO, BYTEARRAY, COPY_COLUMNS, MEMORYVIEW, LOCALS, MODULE_MARK, RANGE, SLICE, VERSION_MARK};
+use crate::error::{err, plain, unversioned, qualified, with_module, CompileError, Pos, Result, BYTEARRAY, COPY_COLUMNS, MEMORYVIEW, LOCALS, MODULE_MARK, RANGE, SLICE, VERSION_MARK};
 use crate::formats::WRITTEN;
 use crate::made_classes;
-use crate::modules::check_asyncio_name;
 use crate::named_tuples::TUPLE;
 use crate::parser::ast::{self, BinaryOp, LogicalOp, UnaryOp};
 use crate::parser::matching::MATCH;
@@ -45,6 +49,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use calls::Given;
 pub(crate) use classes::name_inner_classes;
 use classes::ClassData;
+pub use equality::Equality;
 use functions::Callable;
 use generators::viewed;
 use scopes::label;
@@ -62,7 +67,7 @@ pub struct Analysis {
 pub fn analyze(module: &ast::Module) -> Result<Analysis> {
     analyze_types(module).map_err(|mut error| {
         if error.message.contains("[...]") {
-            error.message.push_str("; a list, dict or tuple cannot hold values of its own type, but an object can");
+            error.message.push_str("; if containers hold others of the same kind without an end, an object can be used for them");
         }
         error
     })
@@ -75,12 +80,23 @@ type Extra = BTreeSet<(String, String)>;
 /// Code outside of a class can give its objects more attributes. Which class that
 /// is only shows with the types, so the analysis then starts again.
 fn analyze_types(module: &ast::Module) -> Result<Analysis> {
+    let without = metaclasses::expand(module)?;
+    let module = without.as_ref().unwrap_or(module);
+    let plain_supers = supers::expand(module);
+    let module = plain_supers.as_ref().unwrap_or(module);
+    let mut shared = Vec::new();
+    let separate = class_variables::expand(module, &mut shared);
+    let module = separate.as_ref().unwrap_or(module);
     let mut extra = Extra::new();
     loop {
         let known = extra.len();
         let result = analyze_with(module, &mut extra);
         if extra.len() == known {
-            return result;
+            shared.retain(|(pos, _)| pos.file() == 0);
+            return result.map(|mut analysis| {
+                analysis.warnings.extend(shared.into_iter().map(|(pos, text)| (pos, plain(&text))));
+                analysis
+            });
         }
     }
 }
@@ -112,6 +128,7 @@ fn analyze_with(module: &ast::Module, extra: &mut Extra) -> Result<Analysis> {
             return err(*pos, format!("function '{}' is defined twice", def.name));
         }
     }
+    typed::JSON_EXTRAS.set(&[]);
     typed::USES_JSON.set(functions.contains_key(&format!("loads{MODULE_MARK}json")));
     let (classes, fields) = classes::collect(module, &mut functions, &mut module_names, extra)?;
     let scopes::Scan { module_cells, classes: local_classes, shared, failed } = scopes::scan(module, &mut functions, extra)?;
@@ -190,6 +207,7 @@ fn analyze_with(module: &ast::Module, extra: &mut Extra) -> Result<Analysis> {
         classes,
         fields,
         hooks: HashMap::new(),
+        meetings: equality::Meetings::default(),
         globals: Vec::new(),
         instances: vec![Instance { name: "<module>".into(), ..Instance::default() }],
         changed: true,
@@ -274,9 +292,16 @@ fn analyze_with(module: &ast::Module, extra: &mut Extra) -> Result<Analysis> {
         .collect::<Vec<Function>>();
     // Closing a generator raises an exception in it.
     let catches = catches || analyzer.extra.iter().any(|(_, name)| name.starts_with(classes::LATE)) || functions.iter().any(|f| f.kind != FunctionKind::Plain);
+    // So does the end of a program whose objects are finalized.
+    let catches = catches || classes.iter().any(|class| class.hooks.iter().any(|(hook, _, _)| *hook >= typed::FREEING));
     let program = Program {
         functions,
         globals: analyzer.globals,
+        order: {
+            let mut names = Vec::new();
+            names_in_order(&module.body, &mut names);
+            names
+        },
         classes,
         values,
         fields: analyzer.fields,
@@ -332,6 +357,22 @@ pub(crate) fn named_names(expr: &ast::Expr, names: &mut HashSet<String>) {
         return def.params.iter().filter_map(|p| p.default.as_ref()).for_each(|default| named_names(default, names));
     }
     expr.children().into_iter().for_each(|child| named_names(child, names));
+}
+
+/// The names that statements assign, in the order of the first assignments.
+fn names_in_order(body: &[ast::Stmt], out: &mut Vec<String>) {
+    for stmt in body {
+        let blocks = stmt.parts().1;
+        let (mut names, mut inner) = (HashSet::new(), HashSet::new());
+        assigned_names(std::slice::from_ref(stmt), &mut names);
+        blocks.iter().for_each(|block| assigned_names(block, &mut inner));
+        let mut own: Vec<String> = names.into_iter().filter(|name| !inner.contains(name)).collect();
+        own.sort();
+        out.extend(own);
+        blocks.into_iter().for_each(|block| names_in_order(block, out));
+    }
+    let mut seen = HashSet::new();
+    out.retain(|name| seen.insert(name.clone()));
 }
 
 /// Collects the names that statements delete.
@@ -447,7 +488,21 @@ impl Analyzer<'_> {
 impl<'a> Source<'a> {
     fn new(def: &'a ast::FunctionDef, pos: Pos) -> Result<Self> {
         let kind = match (def.is_async, def.yields()) {
-            (true, true) => return err(pos, "'yield' in an async function is not supported yet"),
+            (true, true) => {
+                fn with_value(body: &[ast::Stmt]) -> Option<Pos> {
+                    body.iter().find_map(|stmt| match &stmt.kind {
+                        ast::StmtKind::Return(Some(_)) => Some(stmt.pos),
+                        _ => stmt.parts().1.into_iter().find_map(with_value),
+                    })
+                }
+                if let Some(pos) = def.find(|kind| matches!(kind, ast::ExprKind::YieldFrom(_))) {
+                    return err(pos, "'yield from' inside an async function");
+                }
+                if let Some(pos) = with_value(&def.body) {
+                    return err(pos, "'return' with value in async generator");
+                }
+                FunctionKind::AsyncGenerator
+            }
             (true, false) => FunctionKind::Async,
             (false, true) => FunctionKind::Generator,
             (false, false) => FunctionKind::Plain,
@@ -536,6 +591,8 @@ struct Analyzer<'a> {
     param_names: std::cell::RefCell<HashMap<(usize, usize), attributes::Names>>,
     /// The functions for [`HOOKS`], by class and position.
     hooks: HashMap<(usize, usize), usize>,
+    /// What `__eq__` is asked for inside containers.
+    meetings: equality::Meetings,
     /// The attributes that only code outside of a class assigns.
     extra: &'a mut Extra,
     /// The function around the one whose arguments are being matched.
@@ -632,6 +689,14 @@ impl Context {
     }
 }
 
+/// The dict of `dict.items()` and the like, and otherwise the value itself.
+fn behind_view(expr: &ast::Expr) -> &ast::Expr {
+    match &expr.kind {
+        ast::ExprKind::MethodCall { object, method, args, .. } if args.is_empty() && matches!(&method[..], "items" | "keys" | "values") => object,
+        _ => expr,
+    }
+}
+
 /// Whether this is a list that `tuple_to_list` made of an empty tuple, or a
 /// copy. Its items then have no type any more.
 fn forget_items(list: &mut Expr) -> bool {
@@ -652,8 +717,11 @@ impl<'a> Analyzer<'a> {
             instance.visited = false;
         }
         self.forget_keys();
+        self.forget_meetings();
         self.body(0, &module.body)?;
-        self.class_hooks()
+        self.class_hooks()?;
+        self.equality_hooks();
+        Ok(())
     }
 
     fn body(&mut self, instance: usize, body: &[ast::Stmt]) -> Result<()> {
@@ -820,6 +888,18 @@ impl<'a> Analyzer<'a> {
         }
         self.note(cx, name, ty);
         Ok(var)
+    }
+
+    /// Whether a chain of comparisons can call methods of the program, so that each needs a
+    /// step of its own.
+    fn chains_objects(&mut self, cx: &mut Context, first: &ast::Expr, rest: &[(ast::CompareOp, ast::Expr)]) -> Result<bool> {
+        for part in std::iter::once(first).chain(rest.iter().map(|(_, part)| part)) {
+            let ty = self.type_of(cx, part)?;
+            if ty.members().into_iter().chain([ty.some()]).any(|ty| matches!(ty, Type::Class(class) if !self.classes[class.0.id].pos.in_library())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Assigns the value of an expression.
@@ -1050,10 +1130,6 @@ impl<'a> Analyzer<'a> {
             if self.functions.contains_key(name) || BUILTINS.contains(&name) || SEQUENCE_BUILTINS.contains(&name) {
                 return err(pos, format!("function '{name}' can only be called, not used as a value"));
             }
-            if let Some(name) = name.strip_suffix(ASYNCIO) {
-                check_asyncio_name(name, pos)?;
-                return err(pos, format!("'asyncio.{name}' can only be called, not used as a value"));
-            }
             return err(pos, format!("name '{name}' is not defined"));
         };
         let checked = cx.flow.as_ref().is_some_and(|assigned| !assigned.contains(cx.scoped(name)));
@@ -1169,7 +1245,7 @@ impl<'a> Analyzer<'a> {
             } else if let (ast::StmtKind::While { else_body, .. }, true) = (&stmt.kind, self.never_starts(cx, stmt)?) {
                 out.extend(self.block(cx, else_body)?);
             } else if let (ast::StmtKind::For { iterable, else_body, .. }, true) = (&stmt.kind, self.is_empty(cx, stmt)?) {
-                self.expr(cx, iterable)?;
+                self.expr(cx, behind_view(iterable))?;
                 out.extend(self.block(cx, else_body)?);
             } else if let Some(stmt) = self.statement(cx, stmt)? {
                 out.push(stmt);
@@ -1190,6 +1266,9 @@ impl<'a> Analyzer<'a> {
     /// these argument types.
     fn never_starts(&mut self, cx: &mut Context, stmt: &ast::Stmt) -> Result<bool> {
         let ast::StmtKind::While { condition, .. } = &stmt.kind else { return Ok(false) };
+        if self.never_filled(cx, condition)? {
+            return Ok(true);
+        }
         // If the loop does start, its condition is typed again.
         let before = cx.flow.clone();
         let never = calls::known(&self.condition(cx, condition)?) == Some(false);
@@ -1200,10 +1279,29 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Whether a statement is a loop over an empty tuple in a variable, such as
-    /// `*args` without arguments.
+    /// `*args` without arguments, or over a container that nothing fills.
     fn is_empty(&mut self, cx: &mut Context, stmt: &ast::Stmt) -> Result<bool> {
         let ast::StmtKind::For { iterable, .. } = &stmt.kind else { return Ok(false) };
-        self.is_empty_tuple(cx, iterable)
+        Ok(self.is_empty_tuple(cx, iterable)? || self.never_filled(cx, iterable)?)
+    }
+
+    /// Whether this is a container of which nothing says what it holds, now that everything
+    /// is known. So nothing is ever put into it.
+    fn never_filled(&mut self, cx: &mut Context, expr: &ast::Expr) -> Result<bool> {
+        let expr = behind_view(expr);
+        let is_simple = match &expr.kind {
+            ast::ExprKind::Name(name) => self.resolve(cx, name).is_some(),
+            ast::ExprKind::List(items) => items.is_empty(),
+            ast::ExprKind::Attribute { object, .. } => matches!(&object.kind, ast::ExprKind::Name(name) if self.resolve(cx, name).is_some()),
+            _ => false,
+        };
+        if !self.strict || !is_simple {
+            return Ok(false);
+        }
+        Ok(match self.type_of(cx, expr)? {
+            Type::List(item) | Type::Set(item) | Type::Frozen(item) | Type::Dict(item, _) => *item == Type::Unknown,
+            _ => false,
+        })
     }
 
     fn is_empty_tuple(&mut self, cx: &mut Context, expr: &ast::Expr) -> Result<bool> {
@@ -1403,7 +1501,7 @@ impl<'a> Analyzer<'a> {
                     let dict = ast::ExprKind::Attribute { object: Box::new(object.clone()), name: name.clone() };
                     return self.update_dict(cx, dict, value, pos).map(Some);
                 }
-                if self.is_property_of(&typed, name) || self.asks_method(&typed, special::SET) || self.updates_in_place(current, *op) {
+                if self.is_property_of(&typed, name) || self.asks_method(&typed, special::SET) || matches!(typed.ty, Type::Class(class) if self.asks_reading(class, name)) || self.updates_in_place(current, *op) {
                     let hidden = format!("object@{}:{}", pos.line, pos.col);
                     let base = Box::new(ast::Expr { kind: ast::ExprKind::Name(hidden.clone()), pos });
                     let target = ast::Expr { kind: ast::ExprKind::Attribute { object: base, name: name.clone() }, pos };
@@ -1621,13 +1719,6 @@ impl<'a> Analyzer<'a> {
             let is_builtin = |class: Class| class.0.is_exception && exceptions::is_builtin_attribute(name, |base| class.is_a(self.builtin_class(base)));
             if matches!(object.ty, Type::Class(class) if is_builtin(class)) {
                 return err(target.pos, format!("the attribute '{name}' of an exception cannot be deleted"));
-            }
-            if let Type::Class(class) = object.ty {
-                // Then the class has the default, which would be the value from now on.
-                let has_default = |def: &ast::FunctionDef| def.params.iter().any(|param| param.name == *name && param.default.is_some());
-                if self.find_variable(class, name).is_none() && self.has_method(class, made_classes::ARGUMENTS) && self.methods_named(class, "__init__").any(has_default) {
-                    return err(target.pos, format!("the field '{name}' of '{}' cannot be deleted yet, because it has a default", label(&class.0.name)));
-                }
             }
             let (object, field) = self.attribute_target(cx, object, name, Type::Unknown, pos)?;
             let Some(field) = field else { return Ok(Stmt::Expr(object)) };
@@ -1903,11 +1994,16 @@ impl<'a> Analyzer<'a> {
     }
 
     fn index(&mut self, cx: &mut Context, index: &ast::Expr) -> Result<Expr> {
+        self.index_or(cx, index, Builtin::Index)
+    }
+
+    /// Types an index. `builtin` chooses the error for one that is too large.
+    fn index_or(&mut self, cx: &mut Context, index: &ast::Expr, builtin: Builtin) -> Result<Expr> {
         let mut index = self.expr(cx, index)?;
         self.as_index(cx, &mut index)?;
         self.some(&mut index, "TypeError: indices must be integers or slices, not NoneType");
         self.only_int(cx, &mut index, "TypeError: indices must be integers or slices, not {}")?;
-        self.fit(&mut index, Builtin::Index);
+        self.fit(&mut index, builtin);
         if !matches!(index.ty, Type::Int | Type::Bool | Type::Unknown) {
             return err(index.pos, format!("indices must be int, not {}", index.ty));
         }
@@ -1951,6 +2047,10 @@ impl<'a> Analyzer<'a> {
     fn item_type(&mut self, cx: &Context, container: &mut Expr, ty: Type, pos: Pos) -> Result<()> {
         if let (true, Some(reason)) = (container.ty.is_set(), ty.unhashable()) {
             return err(pos, format!("{ty} cannot be in a set, because {reason}"));
+        }
+        // Loaded data only holds what JSON can have.
+        if container.ty.item().some() == Type::Json && !ty.is_json() {
+            return err(pos, format!("cannot put {ty} into a {}", container.ty));
         }
         let part = match container.ty {
             Type::List(_) => ty.list(),
@@ -2054,6 +2154,19 @@ impl<'a> Analyzer<'a> {
         if let Some(call) = self.class_call(cx, object, name, args, keywords, pos)? {
             return Ok(call);
         }
+        if let (Some(function), true, true) = (calls::builtin_for(name, args.len()), keywords.is_empty(), name.starts_with("__")) {
+            // `items.__iter__()` of a value that is no object.
+            let ty = self.type_of(cx, object)?;
+            let is_iterator = matches!(ty, Type::Iterator(_)) && matches!(function, "iter" | "next");
+            if is_iterator || ty.is_tuple() || ty.is_set() || matches!(ty, Type::List(_) | Type::Dict(..) | Type::Str | Type::Bytes) && function != "next" {
+                let kind = match function {
+                    "in" => ast::ExprKind::Contains { item: Box::new(args[0].clone()), container: Box::new(object.clone()), negated: false },
+                    "[]" => ast::ExprKind::Index { base: Box::new(object.clone()), index: Box::new(args[0].clone()) },
+                    _ => ast::ExprKind::Call { function: function.into(), args: vec![object.clone()], keywords: Vec::new() },
+                };
+                return self.expr(cx, &ast::Expr { kind, pos });
+            }
+        }
         let object = Box::new(self.expr(cx, object)?);
         self.method_on(cx, object, name, args, keywords, pos)
     }
@@ -2068,6 +2181,8 @@ impl<'a> Analyzer<'a> {
         keywords: &[(String, ast::Expr)],
         pos: Pos,
     ) -> Result<Expr> {
+        let raw = name.strip_prefix(special::RAW_GET);
+        let name = raw.unwrap_or(name);
         self.some_object(&mut object, name);
         if object.ty.is_mixed() {
             return self.mixed_method(cx, *object, name, args, keywords, pos);
@@ -2099,10 +2214,10 @@ impl<'a> Analyzer<'a> {
                 given = Given::plain(vec![object, given.values.remove(0)]);
                 return self.call_directly(cx, &function, None, Some(given), pos);
             }
-            if !self.has_method(class, name) || self.is_property_of(&object, name) {
+            if !self.has_method(class, name) || self.is_property_of(&object, name) || raw.is_none() && self.asks_reading(class, name) {
                 // It can still hold a function.
                 let is_field = self.has_field(class, name);
-                let is_known = is_field || self.has_attribute(class, name) || self.has_method(class, "__getattr__");
+                let is_known = is_field || self.asks_reading(class, name) || self.has_attribute(class, name) || self.has_method(class, "__getattr__");
                 if !is_known {
                     self.method_of(class, name, pos)?;
                 }
@@ -2181,7 +2296,7 @@ impl<'a> Analyzer<'a> {
             }
             (Type::List(_), "pop", [] | [_]) => {
                 self.known_items(&object)?;
-                let index = args.first().map(|i| self.index(cx, i)).transpose()?.map(Box::new);
+                let index = args.first().map(|i| self.index_or(cx, i, Builtin::Narrow)).transpose()?.map(Box::new);
                 return Ok(Expr { ty: object.ty.item(), kind: ExprKind::Pop { list: object, index }, pos });
             }
             (Type::List(_), "sort", []) => {
@@ -2196,7 +2311,7 @@ impl<'a> Analyzer<'a> {
             (Type::List(_), "clear", []) => (Method::ListClear, vec![], Type::None),
             (Type::List(_), "copy", []) => (Method::ListCopy, vec![], object.ty),
             (Type::List(_), "insert", [index, value]) => {
-                let index = self.index(cx, index)?;
+                let index = self.index_or(cx, index, Builtin::Narrow)?;
                 let mut value = self.expr(cx, value)?;
                 self.item_value(cx, &mut object, &mut value)?;
                 (Method::ListInsert, vec![index, value], Type::None)
@@ -2473,6 +2588,7 @@ impl<'a> Analyzer<'a> {
             return self.iterable(cx, &reversed);
         }
         let mut object = match &iterable.kind {
+            ast::ExprKind::Async(inner) => return self.async_iterable(cx, inner),
             ast::ExprKind::Call { .. } if self.is_builtin_call(iterable, "range") => {
                 return Ok((Iterable::Range(Box::new(self.range(cx, iterable)?)), Type::Int));
             }
@@ -2501,7 +2617,10 @@ impl<'a> Analyzer<'a> {
                 if !keywords.is_empty() {
                     return err(pos, "options of zip() are not supported yet");
                 }
-                if args.is_empty() {
+                // With an empty list, there is nothing to go through.
+                let is_simple = |arg: &ast::Expr| matches!(&arg.kind, ast::ExprKind::Name(_)) || matches!(&arg.kind, ast::ExprKind::List(items) if items.iter().all(sets::is_constant));
+                let is_empty = |arg: &ast::Expr| matches!(&arg.kind, ast::ExprKind::List(items) if items.is_empty());
+                if args.is_empty() || args.iter().all(is_simple) && args.iter().any(is_empty) {
                     let nothing = Expr { kind: ExprKind::List(Vec::new()), ty: Type::tuple(Vec::new()).list(), pos };
                     return self.iterate(cx, nothing, (true, false), pos);
                 }
@@ -2514,6 +2633,12 @@ impl<'a> Analyzer<'a> {
             {
                 if !keywords.is_empty() {
                     return err(pos, format!("{function}() takes no keyword arguments"));
+                }
+                if let [ast::Expr { kind: ast::ExprKind::Name(_), .. }, ast::Expr { kind: ast::ExprKind::List(items), .. }] = &args[..] {
+                    if items.is_empty() {
+                        let nothing = Expr { kind: ExprKind::List(Vec::new()), ty: Type::tuple(Vec::new()).list(), pos };
+                        return self.iterate(cx, nothing, (true, false), pos);
+                    }
                 }
                 return self.mapped(cx, args, function == "filter", pos);
             }
@@ -2541,6 +2666,25 @@ impl<'a> Analyzer<'a> {
             object = self.mixed_items(cx, object, NOT_ITERABLE)?;
         }
         self.iterate(cx, object, parts, pos)
+    }
+
+    /// Types what `async for` goes through: an asynchronous generator, or an object for
+    /// which one is made.
+    fn async_iterable(&mut self, cx: &mut Context, inner: &ast::Expr) -> Result<(Iterable, Type)> {
+        let pos = inner.pos;
+        let mut object = self.expr(cx, inner)?;
+        self.soften(&mut object);
+        if let Type::Class(_) = object.ty {
+            object = self.invoke(cx, object, "__aiter__", Given::plain(Vec::new()), 0, pos)?;
+            if let Type::Class(_) = object.ty {
+                object = self.call_directly(cx, &format!("_async_items{MODULE_MARK}_builtins"), None, Some(Given::plain(vec![object])), pos)?;
+            }
+        }
+        match object.ty {
+            Type::Iterator(steps) if steps.waits => Ok((Iterable::Iterator(object), steps.item)),
+            Type::Unknown => Ok((Iterable::Sequence(object), Type::Unknown)),
+            ty => err(pos, format!("'async for' needs an object with __aiter__, not {ty}")),
+        }
     }
 
     /// Types a loop over a value. Of a dict, `parts` says whether it goes
@@ -2572,6 +2716,7 @@ impl<'a> Analyzer<'a> {
                 (Iterable::Dict { dict: object, keys, values }, ty)
             }
             Type::Set(item) | Type::Frozen(item) => (Iterable::Dict { dict: object, keys: true, values: false }, *item),
+            Type::Iterator(steps) if steps.waits => return err(pos, "only 'async for' can go through an asynchronous generator"),
             Type::Iterator(steps) => (Iterable::Iterator(object), steps.item),
             Type::View(view, key, value) => {
                 let ty = match view {
@@ -2831,6 +2976,14 @@ impl<'a> Analyzer<'a> {
         clauses: &[ast::Clause],
         pos: Pos,
     ) -> Result<Expr> {
+        if self.never_filled(cx, &clauses[0].iterable)? {
+            let iterable = self.expr(cx, behind_view(&clauses[0].iterable))?;
+            let (kind, ty) = match value {
+                Some(_) => (ExprKind::Dict(Vec::new()), Type::dict(Type::Unknown, Type::Unknown)),
+                None => (ExprKind::List(Vec::new()), Type::Unknown.list()),
+            };
+            return Ok(self.never(cx.instance, vec![iterable], kind, ty, pos));
+        }
         let (outer, flow) = (cx.scopes.len(), cx.flow.clone());
         let mut typed = Vec::new();
         for (i, clause) in clauses.iter().enumerate() {
@@ -3108,7 +3261,8 @@ impl<'a> Analyzer<'a> {
                 }
                 ast::FStringPart::Value { value, conversion, spec } => (value, conversion, spec),
             };
-            let mut value = self.expr(cx, value)?;
+            let value = self.expr(cx, value)?;
+            let mut value = self.shown_sum(value)?;
             let to_string = |builtin, value: Expr| {
                 let pos = value.pos;
                 Expr { kind: ExprKind::Builtin { builtin, arg: Box::new(value) }, ty: Type::Str, pos }
@@ -3209,7 +3363,7 @@ impl<'a> Analyzer<'a> {
             // Objects such as decimals, which the library adds up.
             let is_object = |ty: Type| matches!(ty, Type::Class(class) if class.0.value.is_none());
             let start = rest.first().map(|start| self.type_of(cx, start)).transpose()?;
-            if rest.len() < 2 && (start.is_some_and(is_object) || self.type_of(cx, items).is_ok_and(|ty| is_object(ty.item()) || matches!(ty, Type::Tuple(items) if items.first().is_some_and(|ty| is_object(*ty))))) {
+            if rest.len() < 2 && (start.is_some_and(is_object) || self.type_of(cx, items).is_ok_and(|ty| is_object(ty.item()) || ty.item().members().into_iter().any(is_object) || matches!(ty, Type::Tuple(items) if items.first().is_some_and(|ty| is_object(*ty))))) {
                 return self.call(cx, &format!("_add_up{MODULE_MARK}_builtins"), args, &[], pos);
             }
         }
@@ -3329,7 +3483,11 @@ impl<'a> Analyzer<'a> {
                 self.function_order(ty, self.function_names(ty), expr.pos)?;
             }
         }
-        self.any_expr(cx, expr).map_err(|error| {
+        let result = self.any_expr(cx, expr);
+        if let Ok(value) = &result {
+            self.note_type(value.ty);
+        }
+        result.map_err(|error| {
             if !error.pos.in_library() || expr.pos.in_library() {
                 return error;
             }
@@ -3410,7 +3568,7 @@ impl<'a> Analyzer<'a> {
             ast::ExprKind::Named { name, value } => {
                 let mut value = self.expr(cx, value)?;
                 let outer = cx.instance != 0 && self.functions[&self.instances[cx.instance].name].nonlocals.contains(name);
-                if (cx.scoped(name) != name && !outer) || self.resolve(cx, name).is_none() {
+                if !name.contains('@') && ((cx.scoped(name) != name && !outer) || self.resolve(cx, name).is_none()) {
                     return err(pos, format!("':=' cannot assign to '{name}' here"));
                 }
                 let var = self.assign_value(cx, name, &mut value, pos)?;
@@ -3501,6 +3659,9 @@ impl<'a> Analyzer<'a> {
                 if !self.strict && (left.ty == Type::Unknown || right.ty == Type::Unknown) {
                     return Ok(Expr { kind: ExprKind::None, ty: Type::Unknown, pos });
                 }
+                if !none && (left.ty.is_mixed() || right.ty.is_mixed()) {
+                    return self.mixed_is(cx, *left, *right, *negated, pos);
+                }
                 if !none && !(has_identity(left.ty.some()) && has_identity(right.ty.some())) {
                     return err(pos, format!("use == to compare {} with {}", left.ty, right.ty));
                 }
@@ -3539,6 +3700,28 @@ impl<'a> Analyzer<'a> {
                 self.meet(item.ty, container.ty.item());
                 return self.contains(cx, *item, *container, *negated, pos);
             }
+            ast::ExprKind::Compare { first, rest } if rest.len() > 1 && self.chains_objects(cx, first, rest)? => {
+                // `a < b < c` is `a < (x := b) and x < c`.
+                let new = |kind, pos| ast::Expr { kind, pos };
+                let mut left = (**first).clone();
+                let mut all: Option<ast::Expr> = None;
+                for (i, (op, right)) in rest.iter().enumerate() {
+                    let (mut right, at) = (right.clone(), right.pos);
+                    let mut next = None;
+                    if i + 1 < rest.len() && !matches!(right.kind, ast::ExprKind::Name(_)) {
+                        let name = format!("chain@{}:{}", at.line, at.col);
+                        next = Some(new(ast::ExprKind::Name(name.clone()), at));
+                        right = new(ast::ExprKind::Named { name, value: Box::new(right) }, at);
+                    }
+                    let next = next.unwrap_or_else(|| right.clone());
+                    let pair = new(ast::ExprKind::Compare { first: Box::new(std::mem::replace(&mut left, next)), rest: vec![(*op, right)] }, pos);
+                    all = Some(match all {
+                        Some(before) => new(ast::ExprKind::Logical { left: Box::new(before), op: LogicalOp::And, right: Box::new(pair) }, pos),
+                        None => pair,
+                    });
+                }
+                return self.expr(cx, &all.expect("there are at least two"));
+            }
             ast::ExprKind::Compare { first, rest } => {
                 let mut first = Box::new(self.expr(cx, first)?);
                 if let [(_, right)] = &rest[..] {
@@ -3556,6 +3739,7 @@ impl<'a> Analyzer<'a> {
                         right = self.tuple_in(cx, right)?;
                     }
                     self.meet(left, right.ty);
+                    left.members().iter().for_each(|a| right.ty.members().iter().for_each(|b| self.note_contents(*a, *b)));
                     // The first two operands are always evaluated.
                     certain.get_or_insert_with(|| cx.flow.clone());
                     let equality = matches!(op, ast::CompareOp::Eq | ast::CompareOp::Ne);
@@ -3587,9 +3771,6 @@ impl<'a> Analyzer<'a> {
                     }
                     if let (Type::Class(a), Type::Class(b)) = (left, right.ty) {
                         if *op == ast::CompareOp::Ne && self.has_method(a, "__ne__") {
-                            if rest.len() > 1 {
-                                return err(right.pos, "'__ne__' in a chain of comparisons is not supported");
-                            }
                             let differ = |s: &mut Self, left: Expr, mut right: Vec<Expr>, _: Type| {
                                 s.reflected_unequal(cx, left, right.remove(0), pos)
                             };
@@ -3638,10 +3819,17 @@ impl<'a> Analyzer<'a> {
                         || (equality && (left.is_unlike(right.ty.some()) || (is_container(left) && is_container(right.ty.some()))))
                         || right.ty == Type::Unknown
                         || (equality && matches!((left, right.ty), (Type::Function(_), Type::Function(_))))
+                        || (equality && matches!((left.some(), right.ty.some()), (Type::Task(_), Type::Task(_)) | (Type::Iterator(_), Type::Iterator(_)) | (Type::Coroutine(_), Type::Coroutine(_))))
                         || (left.is_numeric() && right.ty.some().is_numeric())
                         || (equality && [left, right.ty.some()].iter().all(|ty| ty.is_numeric() || *ty == Type::Complex))
                         || (left == right.ty.some() && matches!(left, Type::Str | Type::Bytes));
                     if !comparable {
+                        if let (true, false, Type::List(_), Type::List(_), 1) = (pos.in_library(), equality, left, right.ty, rest.len()) {
+                            // Such as the method `__lt__` of a deque, which the program need not use.
+                            let sign = Expr { kind: ExprKind::Str(op.symbol().into()), ty: Type::Str, pos };
+                            let given = Given::plain(vec![*first, right, sign]);
+                            return self.call_directly(cx, &format!("_order_lists{MODULE_MARK}_builtins"), None, Some(given), pos);
+                        }
                         return err(right.pos, format!("cannot compare {left} with {}", right.ty));
                     }
                     left = right.ty;
@@ -3712,6 +3900,7 @@ impl<'a> Analyzer<'a> {
             ast::ExprKind::Yield(value) => return self.yield_value(cx, value.as_deref(), pos),
             ast::ExprKind::YieldFrom(value) => return self.yield_from(cx, value, pos),
             ast::ExprKind::Await(value) => return self.await_value(cx, value, pos),
+            ast::ExprKind::Async(_) => return err(pos, "'async' is not supported here"),
             ast::ExprKind::Lambda(def) => return self.function_value(cx, &scopes::nested_key(&def.name, pos), pos),
             ast::ExprKind::CallValue { callee, args, keywords } => {
                 if let ast::ExprKind::Call { function, args: parts, .. } = &callee.kind {
@@ -3723,10 +3912,7 @@ impl<'a> Analyzer<'a> {
                 return self.call_with(cx, callee, args, keywords, pos);
             }
             ast::ExprKind::Call { function, args, keywords } => {
-                return match function.strip_suffix(ASYNCIO) {
-                    Some(name) => self.asyncio_call(cx, name, args, keywords, pos),
-                    None => self.call(cx, function, args, keywords, pos),
-                };
+                return self.call(cx, function, args, keywords, pos);
             }
         };
         Ok(Expr { kind, ty, pos })
@@ -3768,7 +3954,7 @@ impl<'a> Analyzer<'a> {
         };
         let (kind, ty) = match (op, value.kind) {
             (UnaryOp::Neg, ExprKind::Int(n)) if n != i64::MIN => (ExprKind::Int(-n), ty),
-            (UnaryOp::Neg, ExprKind::BigInt(digits)) if digits == [1 << 63] => (ExprKind::Int(i64::MIN), Type::Int),
+            // That -9223372036854775808 is a large one too leaves a number for None.
             (UnaryOp::Neg, ExprKind::Float(n)) => (ExprKind::Float(-n), ty),
             (UnaryOp::Neg, kind) if ty == Type::Int => {
                 (ExprKind::Neg(Box::new(bigint::widen(Expr { kind, ..value }))), Type::Big)
@@ -3950,7 +4136,7 @@ impl<'a> Analyzer<'a> {
         if !matches!(base.ty, Type::List(_) | Type::Str | Type::Bytes | Type::Unknown) {
             return err(pos, format!("cannot slice {}", base.ty));
         }
-        if base.ty == Type::Bytes {
+        if base.ty == Type::Bytes && step.is_some() {
             let base = Box::new(Self::as_text(*base));
             let kind = ExprKind::Slice { base, lower, upper, step };
             return Ok(Self::as_bytes(Expr { kind, ty: Type::Str, pos }));
@@ -3962,6 +4148,7 @@ impl<'a> Analyzer<'a> {
     /// Types `item in container`.
     fn contains(&mut self, cx: &Context, mut item: Expr, container: Expr, negated: bool, pos: Pos) -> Result<Expr> {
         let inside = if let Type::Dict(key, _) = container.ty { *key } else { container.ty.item() };
+        self.note_meeting(item.ty, inside);
         if !item.ty.is_mixed() && !inside.is_mixed() && !matches!(container.ty, Type::Class(_) | Type::Str) {
             // A member of an IntEnum is equal to a number.
             match (item.ty, inside) {
@@ -3979,7 +4166,10 @@ impl<'a> Analyzer<'a> {
         }
         if inside.is_tuple() {
             item = self.tuple_in(cx, item)?;
-        } else if inside.members().iter().any(|ty| ty.is_named_tuple()) && item.ty.some().is_tuple() {
+        } else if inside.members().iter().any(|ty| ty.is_named_tuple()) && item.ty.some().is_tuple() && !inside.is_mixed() {
+            if let Type::List(_) = container.ty {
+                return self.contains_other(cx, item, container, negated, pos);
+            }
             return err(item.pos, format!("cannot look for {} in {}; write it as a named tuple too", item.ty, container.ty));
         }
         let mixed = item.ty.is_mixed() && !inside.is_mixed() && !matches!(container.ty, Type::Class(_) | Type::Unknown);
@@ -4030,11 +4220,21 @@ impl<'a> Analyzer<'a> {
         let wanted = if plain { item.ty.some() } else { item.ty };
         match (wanted, container.ty) {
             (_, Type::Unknown) | (Type::Str | Type::Unknown, Type::Str) => {}
-            (_, Type::List(_) | Type::Set(_) | Type::Frozen(_)) if wanted.merge(container.ty.item()).is_some() => {
+            // A number can be equal to an object, such as a Decimal.
+            (_, Type::List(_) | Type::Set(_) | Type::Frozen(_))
+                if wanted.merge(container.ty.item()).is_some()
+                    || [wanted, container.ty.item().some()].iter().any(|ty| matches!(ty, Type::Class(_))) && wanted.mix(container.ty.item()).is_some() => {
                 self.item_type(cx, &mut container, wanted, item.pos)?;
                 self.refine(cx, &mut item, container.ty.item());
             }
             (key, Type::Dict(..)) => self.key_type(cx, &mut container, key, item.pos)?,
+            (_, Type::List(found)) if self.asks_objects(item.ty, *found) => return self.contains_other(cx, *item, *container, negated, pos),
+            (Type::Class(a), Type::List(Type::Class(b))) => {
+                if self.has_method(a, "__eq__") || self.has_method(*b, "__eq__") {
+                    return self.contains_other(cx, *item, *container, negated, pos);
+                }
+                return Ok(self.never(cx.instance, vec![*item, *container], ExprKind::Bool(negated), Type::Bool, pos));
+            }
             (a, b) => return err(pos, format!("cannot look for {a} in {b}")),
         }
         Ok(Expr { kind: ExprKind::Contains { item, container, negated }, ty: Type::Bool, pos })
@@ -4085,6 +4285,7 @@ impl<'a> Analyzer<'a> {
         }
         if left.ty.some() == Type::Str && op == BinaryOp::Mod && !right.ty.is_mixed() {
             self.some(&mut left, optional::operand_error(op, false, "NoneType", &right.ty.python_name()));
+            self.percent_numbers(cx, &left, &mut right)?;
             return Ok(percent(Method::StrPercent, left, right, pos));
         }
         if left.ty == Type::Bytes && op == BinaryOp::Mod && !right.ty.is_mixed() {
@@ -4129,7 +4330,7 @@ impl<'a> Analyzer<'a> {
                     if value.ty == Type::Optional(&Type::Big) {
                         self.some(value, "TypeError: can't multiply sequence by non-int of type 'NoneType'");
                     }
-                    self.whole(value);
+                    self.fit(value, Builtin::Repeat);
                 }
             }
         }
@@ -4260,7 +4461,7 @@ impl<'a> Analyzer<'a> {
             }
             let typed = args.iter().map(|a| self.expr(cx, a)).collect::<Result<Vec<_>>>()?;
             if let (Some(name), true) = (name.strip_prefix("__"), pos.in_library()) {
-                return self.native(cx, name, typed, pos);
+                return self.library_native(cx, name, typed, pos);
             }
             return self.builtin(cx, name, args, typed, keywords, pos);
         }
@@ -4270,7 +4471,7 @@ impl<'a> Analyzer<'a> {
         if let Some(native) = self.forwards_to(name, args, keywords) {
             // No need for a function in between.
             let typed = args.iter().map(|a| self.expr(cx, a)).collect::<Result<Vec<_>>>()?;
-            return self.native(cx, native, typed, pos);
+            return self.library_native(cx, native, typed, pos);
         }
         if self.functions[name].pos.in_library() {
             if let Some(args) = self.library_arguments(name, args) {
@@ -4437,6 +4638,9 @@ impl<'a> Analyzer<'a> {
         keywords: &[(String, ast::Expr)],
         pos: Pos,
     ) -> Result<Expr> {
+        if let "print" | "str" | "repr" = name {
+            typed = typed.into_iter().map(|arg| self.shown_sum(arg)).collect::<Result<_>>()?;
+        }
         if name == "print" {
             let (mut sep, mut end) = (None, None);
             for (keyword, value) in keywords {
@@ -4570,6 +4774,53 @@ impl<'a> Analyzer<'a> {
     }
 }
 
+impl Analyzer<'_> {
+    /// Converts objects that `%d` or `%f` in a constant format needs as numbers.
+    fn percent_numbers(&mut self, cx: &Context, format: &Expr, values: &mut Expr) -> Result<()> {
+        let ExprKind::Str(format) = &format.kind else { return Ok(()) };
+        if let ExprKind::Tuple(items) = &mut values.kind {
+            self.percent_values(cx, format, &mut items.iter_mut())?;
+            values.ty = Type::tuple(items.iter().map(|item| item.ty).collect());
+            return Ok(());
+        }
+        self.percent_values(cx, format, &mut std::iter::once(values))
+    }
+
+    fn percent_values(&mut self, cx: &Context, format: &str, values: &mut dyn Iterator<Item = &mut Expr>) -> Result<()> {
+        let mut letters = format.chars();
+        while letters.any(|letter| letter == '%') {
+            let kind = loop {
+                match letters.next() {
+                    // One dict has all the values.
+                    None | Some('(') => return Ok(()),
+                    Some('*') => drop(values.next()),
+                    Some(letter) if "#0- +.123456789hlL".contains(letter) => {}
+                    Some(letter) => break letter,
+                }
+            };
+            if kind == '%' {
+                continue;
+            }
+            let Some(value) = values.next() else { return Ok(()) };
+            let Type::Class(class) = value.ty else { continue };
+            let (function, method) = match kind {
+                'd' | 'i' | 'u' => ("int", "__int__"),
+                'e' | 'E' | 'f' | 'F' | 'g' | 'G' => ("float", "__float__"),
+                _ => continue,
+            };
+            if self.has_method(class, method) {
+                let pos = value.pos;
+                let object = std::mem::replace(value, Expr { kind: ExprKind::None, ty: Type::None, pos });
+                match self.object_builtin(cx, function, vec![object], pos)? {
+                    Ok(number) => *value = number,
+                    Err(mut objects) => *value = objects.remove(0),
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The option `key` of `sort` and the like.
 fn key_option(keywords: &[(String, ast::Expr)]) -> Option<&ast::Expr> {
     let (_, key) = keywords.iter().find(|(name, _)| name == "key")?;
@@ -4625,7 +4876,7 @@ const ANNOTATE: &str = "declare it, for example 'xs: list[int] = []'";
 const SEQUENCE_BUILTINS: &[&str] = &["list", "dict", "set", "frozenset", "sorted", "sum", "min", "max", "any", "all", "tuple", "reversed"];
 
 const BUILTINS: &[&str] = &[
-    "iter", "next",
+    "iter", "next", "aiter", "anext",
     "print", "range", "int", "float", "str", "bool", "abs", "len", "repr", "format", "enumerate", "zip", "map", "filter", "isinstance",
     "super", "input", "round", "ord", "chr", "divmod", "pow", "hash", "iter", "next", "type", "issubclass", "bytes", "hex", "oct", "bin", "complex",
     "callable", "id", "ascii",

@@ -178,7 +178,7 @@ fn errors() {
     assert_eq!(error("yield 1\n"), "1:1 'yield' outside a function");
     assert_eq!(error("def f():\n  [(yield x) for x in 'a']\n"), "2:5 'yield' cannot be used in a comprehension");
     assert_eq!(error("def f():\n  await g()\n"), "2:3 'await' outside an async function");
-    assert_eq!(error("async def f():\n  async for x in y: pass\n"), "2:9 'async for' is not supported yet");
+    assert_eq!(error("def f():\n  async for x in y: pass\n"), "2:3 'async for' outside an async function");
     assert_eq!(error("sum(x for x in y, 2)\n"), "1:5 put parentheses around this generator expression, as it is not the only argument");
 }
 

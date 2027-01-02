@@ -1,5 +1,6 @@
 # The compiler adds the names of the tests to classes, see `src/testcases.rs`.
 
+import logging as _logging
 import re as _re
 import sys as _sys
 import time as _time
@@ -89,6 +90,51 @@ class _Raises:
         if pattern is not None and not _re.search(pattern, str(error)):
             self._case._fail(self._message, f'"{pattern}" does not match "{error}"')
         return True
+
+
+class _Logs:
+    def __init__(self, case, logger, level, wanted):
+        self._case = case
+        self._logger = _logging.getLogger(logger) if logger is None or isinstance(logger, str) else logger
+        self._level = _logging.INFO if level is None else _logging._check_level(level)
+        self._wanted = wanted
+        self._handler = _Capture()
+        self._handler.setLevel(self._level)
+        self._before = (self._logger.handlers, self._logger.level, self._logger.propagate)
+        self.records = self._handler.records
+        self.output = self._handler.output
+
+    def __enter__(self):
+        logger = self._logger
+        self._before = (logger.handlers, logger.level, logger.propagate)
+        logger.handlers = [self._handler]
+        logger.setLevel(self._level)
+        logger.propagate = False
+        return self
+
+    def __exit__(self, kind, error, trace):
+        self._logger.handlers, self._logger.propagate = self._before[0], self._before[2]
+        self._logger.setLevel(self._before[1])
+        if error is not None:
+            return False
+        if self._wanted:
+            if not self.records:
+                level = _logging.getLevelName(self._level)
+                self._case._fail(None, f"no logs of level {level} or higher triggered on {self._logger.name}")
+        elif self.records:
+            self._case._fail(None, f"Unexpected logs found: {self.output!r}")
+        return False
+
+
+class _Capture(_logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records: list[_logging.LogRecord] = []
+        self.output: list[str] = []
+
+    def emit(self, record):
+        self.records.append(record)
+        self.output.append(f"{record.levelname}:{record.name}:{record.getMessage()}")
 
 
 class _Warns:
@@ -549,6 +595,12 @@ class TestCase:
                 return
             text = f'"{pattern}" does not match "{error}"'
         self._fail(None, text or f"{name} not raised by {function.__name__}")
+
+    def assertLogs(self, logger=None, level=None):
+        return _Logs(self, logger, level, True)
+
+    def assertNoLogs(self, logger=None, level=None):
+        return _Logs(self, logger, level, False)
 
     def assertWarns(self, expected_warning, *, msg=None):
         return _Warns(self, expected_warning, None, msg)

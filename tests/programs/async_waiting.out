@@ -1,0 +1,23 @@
+([0, 1, 4, 9, 16, 25], 2)
+3
+[5, 5, 6]
+1
+err 'g'
+['a', 'b', 'bye'] False
+ValueError('boom') True
+again boom
+Set of Tasks/Futures is empty.
+asyncio.run() cannot be called from a running event loop
+1 1
+[1, None, 3]
+[0, 1, 2]
+lock busy
+False
+['job-0', 'job-1', 'job-2'] False True True
+main!
+True
+[0, 1, 2]
+group timed out
+unhandled errors in a TaskGroup 2 ['OSError', 'ValueError']
+True
+done

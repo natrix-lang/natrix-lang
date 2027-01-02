@@ -455,6 +455,10 @@ impl<'a> Analyzer<'a> {
         if self.has_own(class, name) || has_word(names::COMMON, name) || of_class {
             return Ok(true);
         }
+        // `UserDict` asks for it.
+        if name == "__missing__" && pos.in_library() {
+            return Ok(false);
+        }
         if class.0.is_named_tuple {
             return Ok(builtin_names(Type::tuple(Vec::new())).is_some_and(|names| has_word(names, name)) || matches!(name, "_fields" | "_asdict" | "_replace" | "_make" | "_field_defaults"));
         }
@@ -471,8 +475,11 @@ impl<'a> Analyzer<'a> {
     /// runs, so that only reading it tells.
     pub(super) fn attribute_unsure(&self, object: &Expr, name: &str) -> bool {
         object.ty.members().into_iter().any(|ty| {
-            let Type::Class(class) = ty.some() else { return false };
+            let Type::Class(class) = ty.some() else { return self.has_own_attribute(ty.some(), name) };
             self.family(class).into_iter().any(|class| {
+                if self.asks_reading(class, name) {
+                    return true;
+                }
                 let found = self.find_variable(class, name).is_some() || self.member_class(class, name).is_some();
                 match self.find_member(class, name) {
                     Some((_, member)) => member.kind == Kind::Property,
@@ -725,9 +732,9 @@ impl<'a> Analyzer<'a> {
     // ---- vars and dir ----
 
     /// The attributes of objects of exactly this class in the order in which they get
-    /// them, with whether an object may not have one.
-    fn own_attributes(&self, class: Class, what: &str, pos: Pos) -> Result<Vec<(String, bool)>> {
-        let data = &self.classes[class.0.id];
+    /// them, with whether an object may not have one. Also tells whether that is the order
+    /// in every object.
+    fn own_attributes(&self, class: Class, what: &str, pos: Pos) -> Result<(Vec<(String, bool)>, bool)> {
         let title = plain(&class.0.name);
         let is_made = class.0.is_named_tuple || self.is_enum(class) || class.0.is_exception || self.classes[class.0.id].pos.in_library();
         let has_slots = class.ancestors().any(|class| {
@@ -742,7 +749,7 @@ impl<'a> Analyzer<'a> {
             .map(|(name, id)| (name.clone(), self.fields[*id].checked))
             .collect();
         if what == "dir" || fields.len() < 2 {
-            return Ok(fields);
+            return Ok((fields, true));
         }
         let mut order = Order { analyzer: self, class, names: Vec::new(), certain: true, depth: 0, escapes: false, visited: Vec::new() };
         if let Some((owner, member)) = self.find_member(class, "__init__") {
@@ -762,12 +769,11 @@ impl<'a> Analyzer<'a> {
                 || deleted(name) && (assigned(name) || assignments(&self.module.body, name) > 0)
         });
         if !certain || later.len() > 1 {
-            let (line, col) = (data.pos.line_in_file(), data.pos.col);
-            return err(pos, format!("the order of the attributes in vars() depends on how the program runs for '{title}' at {line}:{col}; assign them one after the other in __init__"));
+            return Ok((fields, false));
         }
         let mut found: Vec<(String, bool)> = names.iter().filter_map(|name| fields.iter().find(|(field, _)| field == name).cloned()).collect();
         found.extend(later.into_iter().cloned());
-        Ok(found)
+        Ok((found, true))
     }
 
     /// The classes that an object can have, with the value for each of them.
@@ -792,8 +798,17 @@ impl<'a> Analyzer<'a> {
             return Ok(Expr { kind: ExprKind::None, ty: Type::Unknown, pos });
         }
         let mut cases = Vec::new();
+        let mut marks: HashMap<String, Vec<(String, String)>> = HashMap::new();
         for class in self.by_class(&object, "vars", pos)? {
-            let fields = self.own_attributes(class, "vars", pos)?;
+            let (fields, is_certain) = self.own_attributes(class, "vars", pos)?;
+            if !is_certain {
+                if class.field(ORDER).is_none() {
+                    // Its objects have to remember the order. The analysis starts again.
+                    self.remember_order(&[class]);
+                }
+                let mark = |(name, id): &(String, usize)| fields.iter().any(|(field, _)| field == name).then(|| (order_mark(*id).to_string(), name.clone()));
+                marks.insert(self.classes[class.0.id].lookup.clone(), class.0.fields.iter().filter_map(mark).collect());
+            }
             if let Some((name, _)) = fields.iter().find(|(name, checked)| *checked && self.find_variable(class, name).is_some()) {
                 return err(pos, format!("vars() does not support '{name}', which can be a variable of the class or of the object"));
             }
@@ -808,7 +823,14 @@ impl<'a> Analyzer<'a> {
             }
             let handler = ast::Handler { classes: Some(vec![new.name("AttributeError")]), name: None, body: vec![stmt(ast::StmtKind::Pass)], pos: new.pos };
             ast::StmtKind::Try { body: vec![stmt(assign)], handlers: vec![handler], else_body: Vec::new(), finally_body: Vec::new() }
-        }, |new, _| (new.expr(ast::ExprKind::Dict(Vec::new())), new.name("found")))
+        }, |new, class| {
+            let empty = new.expr(ast::ExprKind::Dict(Vec::new()));
+            let Some(marks) = marks.get(class) else { return (empty, new.name("found")) };
+            let text = |text: &String| new.expr(ast::ExprKind::Str(text.clone()));
+            let names = new.expr(ast::ExprKind::Dict(marks.iter().map(|(mark, name)| (text(mark), text(name))).collect()));
+            let order = new.expr(ast::ExprKind::Attribute { object: Box::new(new.name("object")), name: ORDER.into() });
+            (empty, special::call(&format!("_arranged{MODULE_MARK}_builtins"), vec![new.name("found"), order, names], new.pos))
+        })
     }
 
     /// Types `dir(object)`.
@@ -833,7 +855,7 @@ impl<'a> Analyzer<'a> {
         let mut cases = Vec::new();
         let mut always = HashMap::new();
         for class in self.by_class(&object, "dir", pos)? {
-            let (mut names, mut fields) = (self.names_of_class(class, pos)?, self.own_attributes(class, "dir", pos)?);
+            let (mut names, mut fields) = (self.names_of_class(class, pos)?, self.own_attributes(class, "dir", pos)?.0);
             names.extend(fields.iter().filter(|(_, checked)| !checked).map(|(name, _)| name.clone()));
             fields.retain(|(name, checked)| *checked && !names.contains(name));
             let lookup = self.classes[class.0.id].lookup.clone();

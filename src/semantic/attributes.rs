@@ -904,6 +904,13 @@ impl<'a> Analyzer<'a> {
         Ok(Stmt::If { condition: Expr { kind: ExprKind::Bool(true), ty: Type::Bool, pos }, body, else_body: Vec::new() })
     }
 
+    /// Lets the objects of some classes remember the order in which they got their attributes.
+    pub(super) fn remember_order(&mut self, classes: &[Class]) {
+        let related = |data: &&classes::ClassData| data.pos.line != 0 && classes.iter().any(|class| class.0.group == data.info.0.group);
+        let names: Vec<String> = self.classes.iter().filter(related).map(|data| data.def.name.clone()).collect();
+        self.extra.extend(names.into_iter().map(|name| (name, ORDER.to_string())));
+    }
+
     /// Puts the items of a copy of `__dict__` in the order in which the object got them. Only
     /// the program itself knows that, so from now on its objects remember it.
     fn arrange(&mut self, cx: &mut Context, object: &ast::Expr, result: &ast::Expr, ty: Type, pos: Pos) -> Result<Option<Stmt>> {
@@ -911,9 +918,7 @@ impl<'a> Analyzer<'a> {
             .filter_map(|ty| if let Type::Class(class) = ty { Some(class) } else { None }).collect();
         if classes.iter().any(|class| class.field(ORDER).is_none()) {
             // The analysis starts again.
-            let related = |data: &&classes::ClassData| data.pos.line != 0 && classes.iter().any(|class| class.0.group == data.info.0.group);
-            let names: Vec<String> = self.classes.iter().filter(related).map(|data| data.def.name.clone()).collect();
-            self.extra.extend(names.into_iter().map(|name| (name, ORDER.to_string())));
+            self.remember_order(&classes);
             return Ok(None);
         }
         let text = |text: String| ast::Expr { kind: ast::ExprKind::Str(text), pos };
@@ -1019,7 +1024,7 @@ impl<'a> Analyzer<'a> {
         let typed = self.expr(cx, object)?;
         let is_value = self.members_of(typed.ty.some()).0.iter().any(|known| known == name);
         // `__getattr__` decides when it is asked.
-        let is_asked = matches!(typed.ty.some(), Type::Class(class) if !self.has_method(class, name) && self.has_method(class, "__getattr__"));
+        let is_asked = matches!(typed.ty.some(), Type::Class(class) if !self.has_method(class, name) && self.has_method(class, "__getattr__") || self.asks_reading(class, name));
         if !is_value && !is_asked {
             return self.class_has_attribute(typed, name, pos);
         }

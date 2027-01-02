@@ -33,3 +33,10 @@ after
 sys
 pop
 
+### encodings
+0
+'caf\xe9\n'
+'caf\ufffd\n'
+'\xe9\u20ac'
+'caf\xe9\n' latin-1
+'hi'

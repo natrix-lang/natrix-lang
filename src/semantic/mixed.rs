@@ -82,6 +82,20 @@ pub(super) fn again(value: &Expr) -> Option<Expr> {
 }
 
 /// The type of the values that all arms give, and the first error.
+impl Arms {
+    /// The types of the views among the results.
+    fn views(&self, found: &mut Vec<Type>) {
+        match self {
+            Arms::Branch(_, a, b) => {
+                a.views(found);
+                b.views(found);
+            }
+            Arms::Value(value) if matches!(value.ty, Type::View(..)) => found.push(value.ty),
+            _ => {}
+        }
+    }
+}
+
 fn common(arms: &Arms, ty: &mut Type) -> Result<()> {
     match arms {
         Arms::Branch(_, a, b) => {
@@ -506,10 +520,31 @@ impl<'a> Analyzer<'a> {
             }
         }
         let failures = self.failures(object.ty, |s, ty| s.attribute_failure(ty, name).or_else(|| Self::argument_failure(ty, name, &given)));
-        let split = self.split(cx.instance, vec![object], pos, &|types, _| failures(types[0]), &mut |s, mut values| {
+        // The keys of a dict in JSON are always texts. If those of another one in `object`
+        // are not, the two have no common view, and the items go to a list.
+        let has_json = object.ty.members().iter().any(|ty| matches!(ty, Type::Dict(_, value) if value.some() == Type::Json));
+        let has_json = has_json && matches!(name, "keys" | "values" | "items") && args.is_empty();
+        let mut split = self.split(cx.instance, vec![object], pos, &|types, _| failures(types[0]), &mut |s, mut values| {
             s.method_on(cx, Box::new(values.remove(0)), name, args, keywords, pos)
         })?;
+        let mut views = Vec::new();
+        if has_json {
+            split.arms.views(&mut views);
+        }
+        let is_known = |ty: &Type| matches!(ty, Type::View(_, key, value) if **key != Type::Unknown && **value != Type::Unknown);
+        if !views.iter().all(|ty| *ty == views[0]) && views.iter().all(is_known) {
+            split.arms = self.collected(cx, split.arms)?;
+        }
         self.unsplit(cx, split)
+    }
+
+    /// The results with lists in place of views.
+    fn collected(&mut self, cx: &mut Context, arms: Arms) -> Result<Arms> {
+        Ok(match arms {
+            Arms::Branch(condition, a, b) => Arms::Branch(condition, Box::new(self.collected(cx, *a)?), Box::new(self.collected(cx, *b)?)),
+            Arms::Value(value) => Arms::Value(self.collect(cx, value)?),
+            fail => fail,
+        })
     }
 
     /// The error for a method that several types have, but with other parameters.
@@ -540,6 +575,32 @@ impl<'a> Analyzer<'a> {
             }
             let op = if negated { ast::CompareOp::Ne } else { ast::CompareOp::Eq };
             Ok(boolean(ExprKind::Compare { first: Box::new(left), rest: vec![(op, right)] }))
+        })?;
+        self.unsplit(cx, split)
+    }
+
+    /// Types `left is right`, where at least one of them can have several types. Numbers and
+    /// texts have no identity here.
+    pub(super) fn mixed_is(&mut self, cx: &Context, left: Expr, right: Expr, negated: bool, pos: Pos) -> Result<Expr> {
+        let boolean = |kind| Expr { kind, ty: Type::Bool, pos };
+        let has_identity = |ty: Type| matches!(ty, Type::Class(_) | Type::Function(_) | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Iterator(_) | Type::Task(_));
+        let (a, b) = (left.ty, right.ty);
+        if !a.members().iter().any(|a| has_identity(*a) && b.members().iter().any(|b| a.is_like(*b))) {
+            return err(pos, format!("use == to compare {a} with {b}"));
+        }
+        let split = self.split(cx.instance, vec![left, right], pos, &|_, _| None, &mut |_, mut values| {
+            let right = values.pop().expect("there are two");
+            let left = values.remove(0);
+            let (a, b) = (left.ty, right.ty);
+            let is_none = a.can_be_none() && b.can_be_none();
+            if has_identity(a) && has_identity(b) && a.is_like(b) || is_none {
+                return Ok(boolean(ExprKind::Is { left: Box::new(left), right: Box::new(right), negated }));
+            }
+            if !a.is_like(b) {
+                return Ok(boolean(ExprKind::Bool(negated)));
+            }
+            let message = format!("NotImplementedError: natrix cannot tell whether two values of type {} are the same object; use ==", a.python_name());
+            Ok(boolean(ExprKind::Fail(message)))
         })?;
         self.unsplit(cx, split)
     }
@@ -642,7 +703,11 @@ impl<'a> Analyzer<'a> {
     pub(super) fn asks_objects(&self, a: Type, b: Type) -> bool {
         let defines = |ty: Type| ty.members().iter().any(|ty| matches!(ty, Type::Class(class) if self.has_method(*class, "__eq__")));
         let other = |ty: Type| ty.members().iter().any(|ty| !matches!(ty, Type::Class(_) | Type::Unknown | Type::None));
-        (defines(a) && other(b)) || (defines(b) && other(a))
+        let unrelated = || {
+            let classes = |ty: Type| ty.members().into_iter().filter_map(|ty| if let Type::Class(class) = ty { Some(class.0.group) } else { None });
+            (a.is_mixed() || b.is_mixed()) && classes(a).any(|a| classes(b).any(|b| a != b))
+        };
+        (defines(a) && other(b)) || (defines(b) && other(a)) || (defines(a) || defines(b)) && unrelated()
     }
 
     /// Whether the types say that values are different, without asking any method.
@@ -658,7 +723,7 @@ impl<'a> Analyzer<'a> {
     }
 
     /// Types `left == right` or `left != right` for those.
-    pub(super) fn equality(&mut self, cx: &mut Context, left: Expr, op: ast::CompareOp, right: Expr, pos: Pos) -> Result<Expr> {
+    pub(super) fn equality(&mut self, cx: &Context, left: Expr, op: ast::CompareOp, right: Expr, pos: Pos) -> Result<Expr> {
         let boolean = |kind| Expr { kind, ty: Type::Bool, pos };
         let differs = op == ast::CompareOp::Ne;
         let split = self.split(cx.instance, vec![left, right], pos, &|_, _| None, &mut |s, mut values| {
@@ -672,6 +737,9 @@ impl<'a> Analyzer<'a> {
                     let (row, other) = if is_row(a) { (left, right) } else { (right, left) };
                     let row = Box::new(s.tuple_in(cx, row)?);
                     return Ok(boolean(ExprKind::Compare { first: row, rest: vec![(op, other)] }));
+                }
+                (Type::Class(a), Type::Class(b)) if a.0.group != b.0.group && (ask(left.ty) || ask(right.ty)) => {
+                    return s.equals_other(cx, left, op, right, pos);
                 }
                 (Type::Class(_), Type::Class(_)) | (Type::None, _) | (_, Type::None) => {
                     return Ok(boolean(ExprKind::Compare { first: Box::new(left), rest: vec![(op, right)] }));
@@ -780,7 +848,12 @@ impl<'a> Analyzer<'a> {
     /// The items of a value as a list. Of a dict, these are the keys.
     pub(super) fn mixed_items(&mut self, cx: &Context, value: Expr, problem: &str) -> Result<Expr> {
         let pos = value.pos;
-        let failure = |types: &[Type], _: &CompileError| match types[0] {
+        // Objects that nothing can iterate over are an error when the program runs, like numbers.
+        let unable: Vec<Type> = value.ty.members().into_iter().filter(|ty| {
+            matches!(ty, Type::Class(class) if !self.has_method(*class, "__iter__") && !self.has_method(*class, "__getitem__"))
+        }).collect();
+        let failure = move |types: &[Type], _: &CompileError| match types[0] {
+            ty @ Type::Class(_) if unable.contains(&ty) => Some(format!("TypeError: {}", problem.replace("{}", &ty.python_name()))),
             Type::Class(_) | Type::Iterator(_) | Type::View(..) => None,
             ty => Some(format!("TypeError: {}", problem.replace("{}", &ty.python_name()))),
         };
@@ -793,6 +866,10 @@ impl<'a> Analyzer<'a> {
                 Type::Set(item) | Type::Frozen(item) => (Method::SetItems, item.list()),
                 Type::Str => (Method::StrChars, Type::Str.list()),
                 Type::Bytes => (Method::BytesItems, Type::Int.list()),
+                // Only objects with a length surely have an end.
+                Type::Class(class) if s.has_method(class, "__iter__") && s.has_method(class, "__len__") => {
+                    return s.call_directly(cx, &format!("_listed{MODULE_MARK}_builtins"), None, Some(Given::plain(vec![value])), pos);
+                }
                 Type::Class(_) | Type::Iterator(_) | Type::View(..) => {
                     return err(pos, format!("cannot iterate over a value that is sometimes {}", value.ty));
                 }
@@ -844,15 +921,26 @@ impl<'a> Analyzer<'a> {
     /// Types `sum` of a list whose items have several types.
     pub(super) fn mixed_sum(&self, list: Expr, pos: Pos) -> Result<Expr> {
         let items = list.ty.item().members();
-        if !items.iter().any(|ty| ty.is_numeric()) || items.contains(&Type::Complex) {
+        if !items.iter().any(|ty| ty.is_numeric()) && !items.contains(&Type::Complex) {
             return err(pos, format!("cannot add up {} items", list.ty.item()));
         }
         let kind = ExprKind::Method { method: Method::ListSumMixed, object: Box::new(list), args: vec![] };
-        let sum = Expr { kind, ty: Type::one_of(vec![Type::Big, Type::Float]), pos };
-        if items.contains(&Type::Float) {
+        // Of nothing, the sum is an integer.
+        let can_be = [Type::Big, Type::Float, Type::Complex].into_iter().filter(|ty| *ty != Type::Complex || items.contains(ty));
+        let sum = Expr { kind, ty: Type::one_of(can_be.collect()), pos };
+        if items.contains(&Type::Float) || items.contains(&Type::Complex) {
             return Ok(sum);
         }
         Ok(Expr { kind: ExprKind::Cast { value: Box::new(sum), message: None }, ty: Type::Big, pos })
+    }
+
+    /// A sum of floats that becomes a text at once. Without items, it is `0` and not `0.0`.
+    /// Anywhere else, it stays a float, which only differs in how it is written.
+    pub(super) fn shown_sum(&self, value: Expr) -> Result<Expr> {
+        match value.kind {
+            ExprKind::Method { method: Method::ListSumFloat, object, .. } => self.mixed_sum(*object, value.pos),
+            _ => Ok(value),
+        }
     }
 
     /// `dict.get(key, default)`, or `pop`, with a default that is not like the
@@ -924,7 +1012,7 @@ impl<'a> Analyzer<'a> {
         let (mut arms, mut first, mut worked) = (Vec::new(), None, false);
         for ty in loaded.ty.members() {
             // Typing it would give the dict other keys, see `refine`.
-            if let (Type::Json, Type::Dict(..), Some(message)) = (loaded.ty.some(), ty, failure(self, ty)) {
+            if let (Type::Json | Type::Nested(_), Type::Dict(..), Some(message)) = (loaded.ty.some(), ty, failure(self, ty)) {
                 arms.push((ty, vec![Stmt::Expr(Expr { kind: ExprKind::Fail(message), ty: Type::None, pos })]));
                 continue;
             }
@@ -968,6 +1056,9 @@ impl<'a> Analyzer<'a> {
         match ty {
             Type::Dict(key, value) if what == "assignment" && value.some() == Type::Json && key.is_unlike(by) => {
                 Some(format!("TypeError: the keys of JSON values are strings, not {}", by.python_name()))
+            }
+            Type::Dict(key, value) if what == "assignment" && matches!(value.some(), Type::Nested(_)) && key.is_unlike(by) => {
+                Some(format!("NotImplementedError: natrix knows only keys of type {key} for these dicts, not {}", by.python_name()))
             }
             Type::List(_) | Type::Dict(..) => self.subscript_failure(ty, by, index),
             Type::Class(class) if self.has_method(class, if what == "deletion" { "__delitem__" } else { "__setitem__" }) => None,

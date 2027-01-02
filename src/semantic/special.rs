@@ -28,6 +28,10 @@ pub(super) const OWN: &str = "__own_";
 pub(super) const CLASS_GET: &str = "__class_get_";
 pub(super) const SET: &str = "__setattr_of_";
 pub(super) const DELETE: &str = "__delattr_of_";
+pub(super) const GET: &str = "__getattribute_of_";
+
+/// Before the name of an attribute that is read without asking `__getattribute__`.
+pub(super) const RAW_GET: &str = "__raw_get_";
 
 /// The class method that calls `__new__` and `__init__`.
 pub(super) const MAKE: &str = "__make_object";
@@ -36,19 +40,25 @@ pub(super) const MAKE: &str = "__make_object";
 const OBJECT_GET: &str = "__get_object";
 const GET_OF_CLASS: &str = "__get_class";
 
+/// The condition of an `if` at the end of a class, whose statements run after `__init_subclass__`.
+pub(super) const MADE: &str = "@made";
+
+/// The class method that makes an object in any case, if [`MAKE`] is that of a metaclass.
+pub(super) const PLAIN: &str = "__make_plain";
+
 /// The function that makes the dict for `object.__dict__`.
 pub(super) const FIELDS: &str = "_fields_of\u{a6}_special";
 
 /// Methods that this module or the analysis gives a meaning.
 pub(super) const KNOWN: &[&str] =
-    &["__get__", "__set__", "__delete__", "__set_name__", "__init_subclass__", "__new__", "__setattr__", "__delattr__"];
+    &["__get__", "__set__", "__delete__", "__set_name__", "__init_subclass__", "__new__", "__setattr__", "__delattr__", "__getattribute__"];
 
 /// Those that are class methods without saying so.
 pub(super) const OF_CLASSES: &[&str] = &["__init_subclass__", "__new__"];
 
 /// Whether this module adds a method with this name.
 pub(super) fn is_added(name: &str) -> bool {
-    [SET, DELETE, CLASS_GET, OBJECT_GET, GET_OF_CLASS, MAKE].iter().any(|start| name.starts_with(start))
+    [SET, DELETE, GET, CLASS_GET, OBJECT_GET, GET_OF_CLASS, MAKE, PLAIN, metaclasses::META, supers::SUPER].iter().any(|start| name.starts_with(start))
 }
 
 /// How the names of the copies of a method start.
@@ -56,28 +66,29 @@ pub(super) fn copies_of(name: &str) -> &'static [&'static str] {
     match name {
         "__setattr__" => &[SET],
         "__delattr__" => &[DELETE],
+        "__getattribute__" => &[GET],
         "__get__" => &[OBJECT_GET, GET_OF_CLASS],
         _ => &[],
     }
 }
 
-fn expr(kind: E, pos: Pos) -> ast::Expr {
+pub(super) fn expr(kind: E, pos: Pos) -> ast::Expr {
     ast::Expr { kind, pos }
 }
 
-fn name(name: &str, pos: Pos) -> ast::Expr {
+pub(super) fn name(name: &str, pos: Pos) -> ast::Expr {
     expr(E::Name(name.into()), pos)
 }
 
-fn text(text: &str, pos: Pos) -> ast::Expr {
+pub(super) fn text(text: &str, pos: Pos) -> ast::Expr {
     expr(E::Str(text.into()), pos)
 }
 
-fn attribute(object: ast::Expr, name: &str, pos: Pos) -> ast::Expr {
+pub(super) fn attribute(object: ast::Expr, name: &str, pos: Pos) -> ast::Expr {
     expr(E::Attribute { object: Box::new(object), name: name.into() }, pos)
 }
 
-fn method_call(object: ast::Expr, method: &str, args: Vec<ast::Expr>, pos: Pos) -> ast::Expr {
+pub(super) fn method_call(object: ast::Expr, method: &str, args: Vec<ast::Expr>, pos: Pos) -> ast::Expr {
     expr(E::MethodCall { object: Box::new(object), method: method.into(), args, keywords: Vec::new() }, pos)
 }
 
@@ -89,17 +100,17 @@ fn of_attributes(function: &str, args: Vec<ast::Expr>, pos: Pos) -> ast::Expr {
     call(&format!("{ATTRIBUTES}{function}"), args, pos)
 }
 
-fn stmt(kind: S, pos: Pos) -> ast::Stmt {
+pub(super) fn stmt(kind: S, pos: Pos) -> ast::Stmt {
     ast::Stmt { kind, pos }
 }
 
-fn returns(value: ast::Expr) -> ast::Stmt {
+pub(super) fn returns(value: ast::Expr) -> ast::Stmt {
     let pos = value.pos;
     stmt(S::Return(Some(value)), pos)
 }
 
 /// A method with these parameters.
-fn method(name: &str, params: &[&str], decorators: Vec<ast::Expr>, body: Vec<ast::Stmt>, pos: Pos) -> ast::Stmt {
+pub(super) fn method(name: &str, params: &[&str], decorators: Vec<ast::Expr>, body: Vec<ast::Stmt>, pos: Pos) -> ast::Stmt {
     let param = |name: &&str| ast::Param { name: name.to_string(), kind: ast::ParamKind::Plain, annotation: None, default: None };
     let def = FunctionDef { name: name.into(), params: params.iter().map(param).collect(), body, is_async: false, decorators };
     stmt(S::FunctionDef(def), pos)
@@ -107,7 +118,7 @@ fn method(name: &str, params: &[&str], decorators: Vec<ast::Expr>, body: Vec<ast
 
 /// Changes every expression in statements, the inner ones first, also in nested
 /// functions and classes.
-fn each_expr(body: &mut [ast::Stmt], change: &mut dyn FnMut(&mut ast::Expr)) {
+pub(super) fn each_expr(body: &mut [ast::Stmt], change: &mut dyn FnMut(&mut ast::Expr)) {
     fn inside(e: &mut ast::Expr, change: &mut dyn FnMut(&mut ast::Expr)) {
         if let E::Lambda(def) = &mut e.kind {
             def.params.iter_mut().filter_map(|param| param.default.as_mut()).for_each(|e| inside(e, change));
@@ -136,7 +147,7 @@ fn each_expr(body: &mut [ast::Stmt], change: &mut dyn FnMut(&mut ast::Expr)) {
 }
 
 /// Changes every list of statements, the inner ones first.
-fn each_block(body: &mut Vec<ast::Stmt>, change: &mut dyn FnMut(&mut Vec<ast::Stmt>)) {
+pub(super) fn each_block(body: &mut Vec<ast::Stmt>, change: &mut dyn FnMut(&mut Vec<ast::Stmt>)) {
     for stmt in body.iter_mut() {
         match &mut stmt.kind {
             S::FunctionDef(def) => each_block(&mut def.body, change),
@@ -147,7 +158,18 @@ fn each_block(body: &mut Vec<ast::Stmt>, change: &mut dyn FnMut(&mut Vec<ast::St
     change(body);
 }
 
-fn mentions(body: &[ast::Stmt], name: &str) -> bool {
+fn each_statement(body: &[ast::Stmt], see: &mut dyn FnMut(&ast::Stmt)) {
+    for stmt in body {
+        see(stmt);
+        match &stmt.kind {
+            S::FunctionDef(def) => each_statement(&def.body, see),
+            S::ClassDef(def) => each_statement(&def.body, see),
+            _ => stmt.parts().1.into_iter().for_each(|block| each_statement(block, see)),
+        }
+    }
+}
+
+pub(super) fn mentions(body: &[ast::Stmt], name: &str) -> bool {
     fn inside(e: &ast::Expr, name: &str) -> bool {
         let own = match &e.kind {
             E::Name(known) | E::Call { function: known, .. } => known == name,
@@ -166,7 +188,7 @@ fn mentions(body: &[ast::Stmt], name: &str) -> bool {
 
 /// Gives the functions inside a copy of a method places of their own, because that is how
 /// the analysis tells functions apart.
-fn move_functions(body: &mut [ast::Stmt], number: u32) {
+pub(super) fn move_functions(body: &mut [ast::Stmt], number: u32) {
     let moved = |pos: Pos| Pos { col: pos.col % COPY_COLUMNS + number * COPY_COLUMNS, ..pos };
     each_expr(body, &mut |e| {
         if let E::Lambda(_) = e.kind {
@@ -626,10 +648,10 @@ fn split_deleted(body: &mut Vec<ast::Stmt>, params: &HashSet<String>) {
 fn keep_defaults(module: &mut ast::Module) {
     let mut wanted = HashSet::new();
     let mut names = HashSet::new();
-    fn classes<'m>(body: &'m mut [ast::Stmt], out: &mut Vec<&'m mut ClassDef>) {
+    fn classes<'m>(body: &'m mut [ast::Stmt], out: &mut Vec<(&'m mut ClassDef, Pos)>) {
         for stmt in body {
             match &mut stmt.kind {
-                S::ClassDef(def) => out.push(def),
+                S::ClassDef(def) => out.push((def, stmt.pos)),
                 S::FunctionDef(def) => classes(&mut def.body, out),
                 kind => kind.blocks_mut().into_iter().for_each(|block| classes(block, out)),
             }
@@ -637,7 +659,7 @@ fn keep_defaults(module: &mut ast::Module) {
     }
     let mut found = Vec::new();
     classes(&mut module.body, &mut found);
-    for def in &found {
+    for (def, _) in &found {
         if def.body.iter().any(|stmt| matches!(&stmt.kind, S::FunctionDef(def) if def.name == made_classes::ARGUMENTS)) {
             names.insert(def.name.clone());
         }
@@ -662,18 +684,45 @@ fn keep_defaults(module: &mut ast::Module) {
     wanted.extend(deleted.into_inner());
     let mut found = Vec::new();
     classes(&mut module.body, &mut found);
-    for def in found.into_iter().filter(|def| names.contains(&def.name)) {
+    for (def, pos) in found.iter_mut().filter(|(def, _)| names.contains(&def.name)) {
         let mut added = Vec::new();
         for stmt in &def.body {
             let S::FunctionDef(init) = &stmt.kind else { continue };
             if init.name != "__init__" {
                 continue;
             }
+            let assign = |name: &String, value: &ast::Expr| ast::Stmt { kind: S::Assign { name: name.clone(), annotation: None, value: value.clone() }, pos: stmt.pos };
             for param in init.params.iter().filter(|param| wanted.contains(&param.name)) {
-                // Others would be evaluated twice.
                 if let Some(default) = param.default.as_ref().filter(|default| calls::is_constant(default)) {
-                    added.push(ast::Stmt { kind: S::Assign { name: param.name.clone(), annotation: None, value: default.clone() }, pos: stmt.pos });
+                    added.push(assign(&param.name, default));
                 }
+            }
+            // Those that are no parameters.
+            for stmt in init.body.iter().filter(|_| stmt.pos == *pos) {
+                if let S::AssignAttribute { name, value, .. } = &stmt.kind {
+                    if wanted.contains(name) && calls::is_constant(value) && !init.params.iter().any(|param| param.name == *name) {
+                        added.push(assign(name, value));
+                    }
+                }
+            }
+        }
+        // Others are evaluated once, for a variable that the class has already.
+        let title = unversioned(def.name.rsplit('.').next().unwrap().split(MODULE_MARK).next().unwrap());
+        let mut at = 0;
+        while at < def.body.len() {
+            let field = match &def.body[at].kind {
+                S::Assign { name, .. } => name.strip_prefix(made_classes::DEFAULT).and_then(|rest| {
+                    let (_, field) = rest.strip_prefix(&title[..])?.strip_prefix('_')?.split_once('_')?;
+                    Some((field.to_string(), name.clone()))
+                }),
+                _ => None,
+            };
+            at += 1;
+            if let Some((field, hidden)) = field.filter(|(field, _)| wanted.contains(field)) {
+                let at_pos = def.body[at - 1].pos;
+                let assign = S::Assign { name: field, annotation: None, value: name(&hidden, at_pos) };
+                def.body.insert(at, ast::Stmt { kind: assign, pos: at_pos });
+                at += 1;
             }
         }
         added.retain(|new| !def.body.iter().any(|stmt| matches!((&stmt.kind, &new.kind), (S::Assign { name: a, .. }, S::Assign { name: b, .. }) if a == b)));
@@ -688,6 +737,8 @@ struct Pass {
     classes: Classes,
     descriptors: Descriptors,
     /// All attributes that the program can assign.
+    /// The attributes that the program reads, if a class has `__getattribute__`.
+    read: HashSet<String>,
     assigned: HashSet<String>,
     /// Whether names for that are also computed.
     is_dynamic: bool,
@@ -696,7 +747,8 @@ struct Pass {
 /// Replaces the special methods of a program. `None` if it has none.
 pub(super) fn expand(module: &ast::Module, extra: &Extra) -> Result<Option<(ast::Module, Descriptors)>> {
     let defines = |stmt: &ast::Stmt| match &stmt.kind {
-        S::FunctionDef(def) => KNOWN.contains(&&def.name[..]),
+        S::FunctionDef(def) => KNOWN.contains(&&def.name[..]) || def.name == MAKE,
+        S::ClassDef(def) if def.body.iter().any(|stmt| matches!(&stmt.kind, S::FunctionDef(def) if def.decorators.iter().skip(1).any(is_accessor))) => true,
         S::ClassDef(def) => !def.options.is_empty() || def.body.iter().any(|stmt| matches!(&stmt.kind, S::FunctionDef(def) if def.name == made_classes::ARGUMENTS)),
         S::Delete(_) => true,
         _ => false,
@@ -709,16 +761,18 @@ pub(super) fn expand(module: &ast::Module, extra: &Extra) -> Result<Option<(ast:
         };
         own || e.children().into_iter().any(special)
     }
+    let identities = identities(&module.body);
     let shares = extra.iter().any(|(key, _)| key.starts_with(SHARED));
     if !shares && !exceptions::any_statement(&module.body, &|stmt| defines(stmt) || stmt.parts().0.into_iter().any(special)) {
         return Ok(None);
     }
     let mut module = module.clone();
     check_copies(&module.body)?;
+    accessors_first(&mut module.body, &identities);
     share_variables(&mut module, extra);
     split_deleted(&mut module.body, &HashSet::new());
     keep_defaults(&mut module);
-    let mut pass = Pass { classes: Classes::default(), descriptors: Vec::new(), assigned: HashSet::new(), is_dynamic: false };
+    let mut pass = Pass { classes: Classes::default(), descriptors: Vec::new(), assigned: HashSet::new(), read: HashSet::new(), is_dynamic: false };
     pass.classes.collect(&module.body);
     let uses_dict = dict_access(&mut module.body);
     classes::attribute_targets(&module.body, &|_| false, &mut pass.assigned);
@@ -728,6 +782,27 @@ pub(super) fn expand(module: &ast::Module, extra: &Extra) -> Result<Option<(ast:
         possible_names(&module.body, &mut names);
         let is_name = |name: &String| !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
         pass.assigned.extend(names.into_iter().filter(is_name));
+    }
+    if pass.classes.0.values().any(|class| class.methods.contains_key("__getattribute__")) {
+        let read = &mut pass.read;
+        each_expr(&mut module.body, &mut |e| match &e.kind {
+            E::Attribute { name, .. } | E::MethodCall { method: name, .. } => {
+                read.insert(name.clone());
+            }
+            _ => {}
+        });
+        // These are read on objects, and not only assigned.
+        each_statement(&module.body, &mut |stmt| {
+            if let S::AugAssignAttribute { name, .. } = &stmt.kind {
+                read.insert(name.clone());
+            }
+        });
+        let mut names = HashSet::new();
+        possible_names(&module.body, &mut names);
+        let is_name = |name: &String| !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+        if attributes::is_used(&module.body, &["getattr", "hasattr"]) {
+            pass.read.extend(names.into_iter().filter(is_name));
+        }
     }
     pass.block(&mut module.body)?;
     if uses_dict {
@@ -986,8 +1061,10 @@ impl Pass {
             }
             body.push(item);
         }
-        if self.classes.method(&class, "__new__").is_some() {
-            added.push(self.maker(&class, pos));
+        if self.classes.method(&class, MAKE).is_some() {
+            added.push(self.maker(PLAIN, &class, pos));
+        } else if self.classes.method(&class, "__new__").is_some() {
+            added.push(self.maker(MAKE, &class, pos));
         }
         body.append(&mut added);
         if !after.is_empty() {
@@ -999,7 +1076,7 @@ impl Pass {
     }
 
     /// What `Class(...)` does if there is a `__new__`.
-    fn maker(&self, class: &str, pos: Pos) -> ast::Stmt {
+    fn maker(&self, called: &str, class: &str, pos: Pos) -> ast::Stmt {
         let given = |object: Option<ast::Expr>| {
             let mut args: Vec<ast::Expr> = object.into_iter().collect();
             args.push(expr(E::Starred(Box::new(name("args", pos))), pos));
@@ -1009,7 +1086,11 @@ impl Pass {
             let (args, keywords) = given(first);
             expr(E::MethodCall { object: Box::new(object), method: method.into(), args, keywords }, pos)
         };
-        let value = call(name("cls", pos), "__new__", Some(name("cls", pos)));
+        let value = if self.classes.method(class, "__new__").is_some() {
+            call(name("cls", pos), "__new__", Some(name("cls", pos)))
+        } else {
+            method_call(name("object", pos), "__new__", vec![name("cls", pos)], pos)
+        };
         let mut body = vec![stmt(S::Assign { name: "result".into(), annotation: None, value }, pos)];
         if self.classes.method(class, "__init__").is_some() {
             let condition = expr(E::Call { function: "isinstance".into(), args: vec![name("result", pos), name("cls", pos)], keywords: Vec::new() }, pos);
@@ -1017,7 +1098,7 @@ impl Pass {
             body.push(stmt(S::If { condition, body: vec![init], else_body: Vec::new() }, pos));
         }
         body.push(returns(name("result", pos)));
-        let mut made = method(MAKE, &["cls", "args", "kwargs"], vec![name("classmethod", pos)], body, pos);
+        let mut made = method(called, &["cls", "args", "kwargs"], vec![name("classmethod", pos)], body, pos);
         if let S::FunctionDef(def) = &mut made.kind {
             def.params[1].kind = ast::ParamKind::Rest;
             def.params[2].kind = ast::ParamKind::KeywordRest;
@@ -1150,6 +1231,55 @@ impl Pass {
                     self.parent_calls(method, which, None);
                 }
             }
+            "__getattribute__" => {
+                if !plain(method, 2) || !method.decorators.is_empty() {
+                    return err(pos, "'__getattribute__' needs exactly 2 parameters here");
+                }
+                let (receiver, param) = (method.params[0].name.clone(), method.params[1].name.clone());
+                let inherits = self.classes.ancestors(class).into_iter().skip(1).any(|base| self.classes.0[base].methods.contains_key("__getattribute__"));
+                let mut assigned = HashSet::new();
+                assigned_names(&method.body, &mut assigned);
+                if assigned.contains(&param) {
+                    return err(pos, format!("'__getattribute__' cannot change its parameter '{param}' here"));
+                }
+                let mut names: Vec<&String> = self.read.iter().filter(|name| !name.starts_with("__") || !name.ends_with("__")).collect();
+                names.sort();
+                for (number, wanted) in (1..).zip(names) {
+                    let mut copy = FunctionDef { name: format!("{GET}{wanted}"), ..method.clone() };
+                    copy.params.remove(1);
+                    move_functions(&mut copy.body, number % 4000);
+                    each_expr(&mut copy.body, &mut |e| {
+                        let pos = e.pos;
+                        match &mut e.kind {
+                            E::Name(name) if *name == param => e.kind = E::Str(wanted.clone()),
+                            E::MethodCall { object, method, args, .. } if method == "__getattribute__" => {
+                                let Some(ast::Expr { kind: E::Str(name), .. }) = args.last() else { return };
+                                if *name != *wanted {
+                                    return;
+                                }
+                                let of_object = matches!(&object.kind, E::Name(name) if name == "object");
+                                if of_object || is_super(object) && !inherits {
+                                    *e = attribute(super::special::name(&receiver, pos), &format!("{RAW_GET}{wanted}"), pos);
+                                } else {
+                                    *method = format!("{GET}{wanted}");
+                                    args.pop();
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                    Folding { known: &about_texts }.block(&mut copy.body);
+                    if self.classes.method(class, "__getattr__").is_some() {
+                        // Python asks it if the other one raises an AttributeError.
+                        let other = method_call(name(&receiver, pos), "__getattr__", vec![text(wanted, pos)], pos);
+                        let classes = Some(vec![name("AttributeError", pos)]);
+                        let handlers = vec![ast::Handler { classes, name: None, body: vec![returns(other)], pos }];
+                        let body = std::mem::take(&mut copy.body);
+                        copy.body = vec![stmt(S::Try { body, handlers, else_body: Vec::new(), finally_body: Vec::new() }, pos)];
+                    }
+                    added.push(stmt(S::FunctionDef(copy), pos));
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1177,6 +1307,78 @@ impl Pass {
     }
 }
 
+/// Whether a decorator makes a property, static method or class method.
+fn is_accessor(decorator: &ast::Expr) -> bool {
+    match &decorator.kind {
+        E::Name(name) => matches!(&name[..], "property" | "staticmethod" | "classmethod"),
+        E::Attribute { name, .. } => matches!(&name[..], "setter" | "getter" | "deleter"),
+        _ => false,
+    }
+}
+
+/// The functions that return their only argument, and those that return such a function.
+/// As decorators, they change nothing.
+fn identities(body: &[ast::Stmt]) -> HashSet<String> {
+    fn results<'a>(body: &'a [ast::Stmt], out: &mut Vec<Option<&'a ast::Expr>>) {
+        for stmt in body {
+            match &stmt.kind {
+                S::Return(value) => out.push(value.as_ref()),
+                S::FunctionDef(_) | S::ClassDef(_) => {}
+                _ => stmt.parts().1.into_iter().for_each(|block| results(block, out)),
+            }
+        }
+    }
+    fn returns_only(body: &[ast::Stmt], wanted: &str) -> bool {
+        let mut found = Vec::new();
+        results(body, &mut found);
+        let mut assigned = HashSet::new();
+        assigned_names(body, &mut assigned);
+        matches!(body.last(), Some(ast::Stmt { kind: S::Return(_), .. }))
+            && !assigned.contains(wanted)
+            && found.iter().all(|value| matches!(value, Some(ast::Expr { kind: E::Name(name), .. }) if name == wanted))
+    }
+    let is_identity = |def: &FunctionDef| def.decorators.is_empty() && !def.is_async && def.params.len() == 1 && returns_only(&def.body, &def.params[0].name);
+    let mut out = HashSet::new();
+    for stmt in body {
+        let S::FunctionDef(def) = &stmt.kind else { continue };
+        if is_identity(def) {
+            out.insert(def.name.clone());
+        }
+        for inner in &def.body {
+            if let S::FunctionDef(inner) = &inner.kind {
+                let result = |stmt: Option<&ast::Stmt>| matches!(stmt, Some(ast::Stmt { kind: S::Return(Some(ast::Expr { kind: E::Name(name), .. })), .. }) if *name == inner.name);
+                if def.decorators.is_empty() && is_identity(inner) && result(def.body.last()) {
+                    out.insert(format!("{}()", def.name));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Puts `@property` and the like before the other decorators of a method, where that
+/// changes nothing. What decorates a static method gets a function in both cases.
+fn accessors_first(body: &mut [ast::Stmt], identities: &HashSet<String>) {
+    for stmt in body {
+        if let S::ClassDef(def) = &mut stmt.kind {
+            for item in &mut def.body {
+                let S::FunctionDef(method) = &mut item.kind else { continue };
+                let Some(at) = method.decorators.iter().position(is_accessor) else { continue };
+                let is_static = matches!(&method.decorators[at].kind, E::Name(name) if name == "staticmethod");
+                let changes_nothing = |decorator: &ast::Expr| match &decorator.kind {
+                    E::Name(name) => identities.contains(name),
+                    E::Call { function, .. } => identities.contains(&format!("{function}()")),
+                    _ => false,
+                };
+                if is_static || method.decorators[..at].iter().all(changes_nothing) {
+                    method.decorators[..=at].rotate_right(1);
+                }
+            }
+        }
+        stmt.kind.blocks_mut().into_iter().for_each(|block| accessors_first(block, identities));
+    }
+}
+
 /// The attributes that `del` could name are not collected, so these are all of them.
 fn deleted(assigned: &HashSet<String>) -> Vec<String> {
     assigned.iter().cloned().collect()
@@ -1186,6 +1388,6 @@ pub(super) fn raw() -> ast::Annotation {
     ast::Annotation { name: RAW.into(), args: Vec::new() }
 }
 
-fn is_super(e: &ast::Expr) -> bool {
+pub(super) fn is_super(e: &ast::Expr) -> bool {
     matches!(&e.kind, E::Call { function, .. } if function == "super")
 }

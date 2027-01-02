@@ -7,7 +7,7 @@
 use crate::ir::instruction::Ty::{self, *};
 use crate::semantic::typed::Type;
 
-pub const SOURCE: &str = concat!(include_str!("rt.rs"), include_str!("alloc.rs"), include_str!("hash.rs"), include_str!("exceptions.rs"), include_str!("text.rs"), include_str!("unicode.rs"), include_str!("mixed.rs"), include_str!("codecs.rs"), include_str!("bytes.rs"), include_str!("bigint.rs"), include_str!("complex.rs"), include_str!("library.rs"), include_str!("regex.rs"), include_str!("patterns.rs"), include_str!("json.rs"), include_str!("copying.rs"), include_str!("hashes.rs"), include_str!("tools.rs"), include_str!("system.rs"), include_str!("builtins.rs"));
+pub const SOURCE: &str = concat!(include_str!("rt.rs"), include_str!("alloc.rs"), include_str!("hash.rs"), include_str!("exceptions.rs"), include_str!("text.rs"), include_str!("unicode.rs"), include_str!("mixed.rs"), include_str!("codecs.rs"), include_str!("bytes.rs"), include_str!("bigint.rs"), include_str!("complex.rs"), include_str!("library.rs"), include_str!("regex.rs"), include_str!("patterns.rs"), include_str!("json.rs"), include_str!("copying.rs"), include_str!("hashes.rs"), include_str!("tools.rs"), include_str!("tasks.rs"), include_str!("system.rs"), include_str!("builtins.rs"), include_str!("finalizers.rs"));
 
 /// The part that is only in modules for CPython.
 pub const PYTHON_SOURCE: &str = include_str!("python.rs");
@@ -139,7 +139,7 @@ runtime! {
     FORMAT_FLOAT = "py_format_float"(F64, Ptr, I64) -> Ptr or error;
     FORMAT_BOOL = "py_format_bool"(Bool, Ptr, I64) -> Ptr or error;
     FORMAT_STR = "py_format_str"(Ptr, Ptr, I64) -> Ptr or error;
-    STR_REPEAT = "py_str_repeat"(Ptr, I64) -> Ptr;
+    STR_REPEAT = "py_str_repeat"(Ptr, I64, I64) -> Ptr or error;
     STR_LEN = "py_str_len"(Ptr) -> I64;
     STR_TRUTHY = "py_str_truthy"(Ptr) -> Bool;
     // Returns -1, 0 or 1.
@@ -181,7 +181,7 @@ runtime! {
     LIST_POP = "py_list_pop"(Ptr, I64, I64) -> I64 or error;
     LIST_EXTEND = "py_list_extend"(Ptr, Ptr);
     LIST_CONCAT = "py_list_concat"(Ptr, Ptr) -> Ptr;
-    LIST_REPEAT = "py_list_repeat"(Ptr, I64) -> Ptr;
+    LIST_REPEAT = "py_list_repeat"(Ptr, I64, I64) -> Ptr or error;
     LIST_SLICE = "py_list_slice"(Ptr, I64, I64) -> Ptr;
     // The bounds, the step, and which bounds were omitted: 1 for the lower one
     // plus 2 for the upper one.
@@ -335,6 +335,28 @@ runtime! {
     CLASS_FIELD = "py_class_field"(I64, I64);
     CLASS_VALUE = "py_class_value"(I64, I64);
     CLASS_HOOK = "py_class_hook"(I64, I64, Ptr, I64);
+    // What objects of a class do in containers with what the `__eq__` above does not
+    // accept: they are never equal, or they are tuples, whose items are in the attributes
+    // that follow. Or there is another function, which perhaps takes a mixed value. Then
+    // the kinds that it accepts, each with the number of a class or the kinds of the items.
+    CLASS_EQUALITY_NEVER = "py_class_equality_never"(I64);
+    CLASS_EQUALITY_TUPLE = "py_class_equality_tuple"(I64);
+    CLASS_EQUALITY_FIELD = "py_class_equality_field"(I64, I64);
+    CLASS_EQUALITY = "py_class_equality"(I64, Ptr, I64);
+    CLASS_EQUALITY_WITH = "py_class_equality_with"(I64, I64, I64);
+    // For programs in which freeing an object can run code of the program, see
+    // `finalizers.rs`. The first one comes before anything else, and the second one
+    // wherever that code can run.
+    USE_CHECKPOINTS = "py_use_checkpoints"();
+    CHECKPOINT = "py_checkpoint"();
+    // Comes before the global variables are released at the end.
+    FINISH = "py_finish"(I64);
+    // Comes between those two for each global variable: kind and value.
+    END_GLOBAL = "py_end_global"(I64, I64);
+    // Gives a variable to the pending exception: kind and value.
+    KEEP = "py_keep"(I64, I64);
+    // Stores an object in an attribute, by position, that does not own it.
+    WEAK_SET = "py_weak_set"(Ptr, I64, Ptr);
     // Functions that are used as values are described like classes, with
     // numbers after those of the classes: number, name, how to print it. Their
     // attributes are what they capture.
@@ -392,8 +414,8 @@ runtime! {
     EXCEPTION_TYPE = "py_exception_type"(Ptr, I64) -> Ptr;
     // Generators and coroutines: the function that runs the body, how it is
     // printed, the number of places for variables, the kinds of what it yields,
-    // is sent and returns, and whether it is a coroutine.
-    GENERATOR_NEW = "py_generator_new"(I64, Ptr, I64, I64, I64, I64, Bool) -> Ptr;
+    // is sent and returns, and 0, or 1 for a coroutine, or 2 for an asynchronous generator.
+    GENERATOR_NEW = "py_generator_new"(I64, Ptr, I64, I64, I64, I64, I64) -> Ptr;
     GENERATOR_RELEASE = "py_generator_release"(Ptr);
     // These run the body up to the next `yield`, and return whether there was
     // one. If the flag is set, StopIteration is raised otherwise.
@@ -419,12 +441,27 @@ runtime! {
     // done yet.
     TASK_AWAIT = "py_task_await"(Ptr, Ptr, I64) -> Bool or error;
     TASK_RELEASE = "py_task_release"(Ptr);
-    TASK_DONE = "py_task_done"(Ptr) -> Bool;
     TASK_RESULT = "py_task_result"(Ptr, I64) -> I64 or error;
     ASYNC_RUN = "py_async_run"(Ptr, I64) -> I64 or error;
     ASYNC_START = "py_async_start"(Ptr, I64) -> Ptr or error;
-    ASYNC_SLEEP = "py_async_sleep"(F64) -> Ptr;
-    ASYNC_GATHER = "py_async_gather"(Ptr, I64) -> Ptr or error;
+    ASYNC_HIDDEN = "py_async_hidden"(Ptr) -> Ptr;
+    // The kind of the result
+    ASYNC_FUTURE = "py_async_future"(I64) -> Ptr;
+    // The tasks, whether exceptions are results, the kind of the items of a list, and
+    // those of a tuple or null.
+    ASYNC_GATHER = "py_async_gather"(Ptr, Bool, I64, Ptr, I64) -> Ptr or error;
+    // Takes ownership of the result.
+    ASYNC_FINISH = "py_async_finish"(Ptr, I64);
+    // These run an asynchronous generator until it yields, ends or waits for something.
+    // They return 1, 0 or 2. After a 2, `ASYNC_RESUME` goes on.
+    ASYNC_NEXT = "py_async_next"(Ptr, I64) -> I64 or error;
+    ASYNC_SEND = "py_async_send"(Ptr, I64, I64) -> I64 or error;
+    ASYNC_THROW = "py_async_throw"(Ptr, Ptr, I64) -> I64 or error;
+    ASYNC_CLOSE = "py_async_close"(Ptr, I64) -> I64 or error;
+    ASYNC_RESUME = "py_async_resume"(Ptr, I64) -> I64 or error;
+    ASYNC_RESUME_CLOSE = "py_async_resume_close"(Ptr, I64) -> I64 or error;
+    // Raises StopAsyncIteration.
+    ASYNC_ENDED = "py_async_ended"(I64);
     // The number and the name of an imported file.
     FILE_NAME = "py_file_name"(I64, Ptr);
     // The class of files, and which attribute is the number of the file.
@@ -465,12 +502,18 @@ pub enum Kind {
     Ints,
     /// Any value that JSON can have, also None.
     Json,
+    /// A dict of such values, with texts as keys.
+    Members,
     /// A list of values of any type.
     Values,
     /// A dict of any type.
     Entries,
     /// An exception. The result can also be None.
     Error,
+    /// An object of a class of the program, or a function. Only for arguments.
+    Object,
+    /// A task or future with any result. As the result of a function, it has none.
+    Task,
 }
 
 impl Kind {
@@ -487,9 +530,11 @@ impl Kind {
             Kind::Floats => Type::Float.list(),
             Kind::Ints => Type::Int.list(),
             Kind::Json => Type::Json.or_none(),
+            Kind::Members => Type::dict(Type::Str, Type::Json.or_none()),
             Kind::Values => Type::Unknown.list(),
             Kind::Entries => Type::dict(Type::Unknown, Type::Unknown),
-            Kind::Error => Type::Unknown,
+            Kind::Error | Kind::Object => Type::Unknown,
+            Kind::Task => Type::task(Type::None),
         }
     }
 }
@@ -528,6 +573,31 @@ macro_rules! natives {
 // Each gets the source line as an extra argument, and can fail. They are in
 // `library.rs`.
 natives! {
+    // The core of asyncio, see `tasks.rs`.
+    "async_timer"(Float) -> Task;
+    "async_pause"() -> Task;
+    // 0 before the end, 1 after it, and 2 if it was cancelled.
+    "async_state"(Task) -> Int;
+    "async_error"(Task) -> Error;
+    // A future whose result is None, and its end.
+    "async_waiter"() -> Task;
+    "async_wake"(Task) -> Nothing;
+    "async_fail"(Task, Error) -> Nothing;
+    "async_cancel"(Task, Error) -> Truth;
+    // Changes how often it was cancelled, and gives the number.
+    "async_cancels"(Task, Int) -> Int;
+    "async_current"() -> Task;
+    // The tasks that are not done, by number.
+    "async_count"() -> Int;
+    "async_task"(Int) -> Task;
+    "async_same"(Task) -> Task;
+    "async_name"(Task) -> Text;
+    "async_set_name"(Task, Text) -> Nothing;
+    // Runs a hidden task once another one is done, or after some seconds.
+    "async_attach"(Task, Task) -> Nothing;
+    "async_detach"(Task, Task) -> Truth;
+    "async_later"(Float, Task) -> Nothing;
+    "async_is_running"() -> Truth;
     "math_acos"(Float) -> Float;
     "math_acosh"(Float) -> Float;
     "math_asin"(Float) -> Float;
@@ -639,6 +709,14 @@ natives! {
     "os_change"(Text, Int) -> Nothing;
     "os_rename"(Text, Text, Truth) -> Nothing;
     "error_current"() -> Error;
+    // See `finalizers.rs`.
+    "gc_collect"() -> Int;
+    "gc_enable"(Truth) -> Nothing;
+    "gc_is_enabled"() -> Truth;
+    "gc_count"() -> Int;
+    "weak_count"(Object) -> Int;
+    "weak_keep"(Object, Truth) -> Nothing;
+    "weak_is_exit"() -> Truth;
     // (exception, whether those that led to it are shown, how many functions)
     "error_lines"(Error, Truth, Int) -> Texts;
     "error_text"(Error) -> Texts;
@@ -693,7 +771,7 @@ natives! {
     // (program, input, whether there is one, seconds)
     "process_talk"(Int, Data, Truth, Float) -> Truth;
     "process_output"(Int, Int) -> Data;
-    "process_file"(Int, Int) -> Int;
+    "process_file"(Int, Int, Text, Text) -> Int;
     "process_return"(Int, Int, Int) -> Nothing;
     "os_list"(Text) -> Texts;
     "os_folder"() -> Text;
@@ -707,10 +785,15 @@ natives! {
     // Replaces the only item of a list by its copy. (the list, whether it is a deep copy)
     "copy"(Values, Truth) -> Nothing;
     // (the algorithm, the state so far, whole blocks) gives the next state
-    "hash_add"(Int, Data, Data) -> Data;
+    "hash_add"(Int, Data, Data, Int) -> Data;
     // (the algorithm, the state so far, the rest, the number of all bytes)
     "hash_end"(Int, Data, Data, Int) -> Data;
     "json_read"(Text) -> Json;
+    // With a mark in front of all texts, see `JsonReader`.
+    "json_read_marked"(Text, Truth, Int, Truth) -> Json;
+    "json_read_loosely"(Text) -> Json;
+    "json_members"(Json) -> Members;
+    "json_null"() -> Json;
     "json_problem"() -> Text;
     "json_problem_place"() -> Int;
     "json_begin"() -> Nothing;

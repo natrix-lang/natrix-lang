@@ -69,6 +69,58 @@ def contextmanager(func):
     return helper
 
 
+class _AsyncManager:
+    def __init__(self, steps):
+        self._steps = steps
+
+    async def __aenter__(self):
+        async for value in self._steps:
+            return value
+        raise RuntimeError("generator didn't yield")
+
+    async def __aexit__(self, kind, error, trace):
+        if error is None:
+            async for _ in self._steps:
+                raise RuntimeError("generator didn't stop")
+            return False
+        try:
+            await self._steps.athrow(error)
+        except StopAsyncIteration:
+            return True
+        except RuntimeError as changed:
+            # A generator turns these into such an error.
+            if isinstance(error, (StopIteration, StopAsyncIteration)) and str(changed).startswith("async generator raised Stop"):
+                return False
+            raise
+        raise RuntimeError("generator didn't stop after athrow()")
+
+
+def asynccontextmanager(func):
+    def helper(*args, **kwds):
+        return _AsyncManager(func(*args, **kwds))
+
+    return helper
+
+
+class aclosing:
+    def __init__(self, thing):
+        self.thing = thing
+
+    async def __aenter__(self):
+        return self.thing
+
+    async def __aexit__(self, kind, error, trace):
+        await self.thing.aclose()
+
+
+class AbstractAsyncContextManager:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, kind, error, trace):
+        return None
+
+
 class AbstractContextManager:
     def __enter__(self):
         return self

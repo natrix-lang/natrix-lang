@@ -1,0 +1,44 @@
+1
+before
+del 1
+after
+5
+del G 5
+g gone
+enter
+exit
+stack del
+x
+enter
+body
+exit
+stack del
+y
+del 7
+in f
+z
+del 8
+dropped
+del 8
+sliced
+del 8
+popped
+loop 20
+loop 21
+del 20
+del 21
+end loop
+del 30
+dp
+del 31
+dc
+del 40
+sc
+exc 50
+del 50
+after exc
+del 61
+70
+del 70
+partial
+del 8

@@ -1,0 +1,31 @@
+item x 1 True
+item y [OrderedDict({'z': None})] True
+item 2 3 False
+key x
+key y
+key 2
+value 1
+value [OrderedDict({'z': None})]
+value 3
+x 1
+y [OrderedDict({'z': None})]
+2 3
+[('x', 1), ('y', [OrderedDict({'z': None})]), (2, 3)] 3 3
+{'x': 1, 'y': 1, 2: 1}
+item x 1 True
+item y {'z': None} True
+key x
+key y
+value 1
+value {'z': None}
+x 1
+y {'z': None}
+[('x', 1), ('y', {'z': None})] 2 2
+item z None True
+key z
+value None
+z None
+[('z', None)] 1 1
+{'z': 1}
+{'x': 1, 'y': 1}
+2.5

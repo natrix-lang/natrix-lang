@@ -17,7 +17,7 @@ pub unsafe extern "C" fn py_id(kind: i64, value: u64) -> i64 {
 
 /// The name of a generator. Other iterators have none of its attributes.
 unsafe fn generator_name(this: *const PyGenerator, attribute: &str, line: i64) -> &'static str {
-    let name = text((*this).description).strip_prefix("generator object ");
+    let name = generator_description(this).strip_prefix("generator object ");
     name.unwrap_or_else(|| raise(line, &format!("AttributeError: '{}' object has no attribute '{attribute}'", generator_type_name(this))))
 }
 

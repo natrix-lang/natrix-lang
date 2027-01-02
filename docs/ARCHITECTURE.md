@@ -15,11 +15,19 @@ source -> lexer -> parser -> modules -> semantic -> ir -> codegen (Cranelift) ->
 | Semantic | `src/semantic` | Works out types and builds a typed tree. Almost all compile-time errors come from here. |
 | IR | `src/ir` | Turns the typed tree into basic blocks and decides who owns each object. |
 | Codegen | `src/codegen` | Translates the IR for Cranelift, which writes an object file. |
-| Driver | `src/driver.rs` | Compiles the runtime once, and links it with the object file. |
+| Driver | `src/driver.rs` | Runs the stages, and writes the executable. |
+| Linker | `src/linker` | Adds the object file to the finished runtime. |
 | Runtime | `src/runtime` | Strings, lists, dicts, files, errors and so on, written in Rust with the standard library only. |
 
-The runtime is not a dependency but text inside the compiler. `rustc` compiles it on the
-first build, and the result is kept in `natrix-runtime` next to the compiler's executable.
+The runtime is not a dependency but text inside the compiler. On Windows and Linux with x86-64,
+`build.rs` compiles it to a finished executable when the compiler itself is built, once for normal
+programs and once for `--check`. It lacks only the program: a table in it has the addresses of all
+functions that programs can call, and an empty place for where the program starts. `src/linker`
+adds the sections of the object file to a copy and fills in the addresses, so no `rustc` and no
+linker are needed, and building is faster.
+
+Elsewhere, and for modules for CPython, `rustc` compiles the runtime on the first build, and links
+it with the object file. The result is kept in `natrix-runtime` next to the compiler's executable.
 The table in `src/runtime/mod.rs` tells the code generator the signature of each function,
 and must match the functions themselves.
 
@@ -59,8 +67,29 @@ works, that is a compile-time error. `isinstance(x, int)` narrows the type of a 
 variable `x` until it is assigned again.
 
 A mixed type has at most one list type, one dict type and so on: `[1]` and `["a"]` in one
-variable are both `list[int or str]`, from where they are made. So a type cannot contain
-itself, and a list that holds lists like itself without an end is an error.
+variable are both `list[int or str]`, from where they are made.
+
+A type that would contain itself without an end, such as that of a syntax tree made of lists,
+becomes a `Type::Nested` once it is deeper than `MAX_DEPTH` (`src/semantic/nested.rs`). It has
+the types of the leaves and says whether there are lists, tuples and dicts; the items of these
+are values of the nested type again, so its members are made when they are asked for. Only the
+part that repeats changes, so `tuple[int, nested]` stays a tuple of two. Two different nested
+types never share a container. A list that holds itself, as after `a.append(a)`, works and
+prints as `[1, [...]]`, but is never freed.
+
+## Equality in containers
+
+`x in [...]`, `==` of containers and dict lookups compare values in the runtime, which has to
+call `__eq__` of the program, also where the other value is an integer or an object of another
+class. `src/semantic/equality.rs` notes which classes meet which other types in containers. For
+these, it compiles `__eq__` once more, with a mixed type for the other value. Classes that only
+meet themselves cost nothing more. If `__eq__` does not compile for the other type, comparing
+them raises `NotImplementedError` rather than giving a wrong answer.
+
+The same object is equal to itself in containers, as in CPython. For floats, which are no
+objects here, `float("nan")` and `math.nan` put a number into the NaN that tells them apart, so
+`x in [x]` is true and `float("nan") in [float("nan")]` is not. The results of calculations such
+as `inf - inf` have no number, and never equal anything.
 
 ## Tuples
 
@@ -118,6 +147,9 @@ function that writes each value at its place, and `Decimal("1.25")` gets its dig
 A named tuple becomes an ordinary class right after parsing, see `src/named_tuples.rs`. Its
 method `@tuple` returns the fields as a tuple, and the type checker calls it (`tuple_in`) where
 Python treats a named tuple as a tuple: for unpacking, slices, `+` and so on.
+`make_dataclass` becomes a class with `@dataclass` there too. Before that, `src/module_names.rs`
+turns `lib = json` and `importlib.import_module("json")` into import statements, because a
+module is no value.
 
 What only says something to type checkers is removed by `src/typing.rs`: first what is under
 `if TYPE_CHECKING:`, before the imports are loaded, and then type variables, aliases and the like.
@@ -152,8 +184,8 @@ members are made when they are asked for (`Type::members`), and everything that 
 types works for it. A list that a program puts into loaded data gets the item type `Json` from the
 start (`refine`), so it stays the same object and is not copied. A dict from JSON always has
 strings as keys; using it with others is an error. In programs that import `json`, a type
-that would contain itself without an end becomes `Json` as well (`Type::limited`), so functions that
-return a changed copy of any value work. The runtime reads JSON (`src/runtime/json.rs`), and
+of JSON values that would contain itself without an end becomes `Json` as well (`Type::limited`), so
+functions that return a changed copy of any value work. The runtime reads JSON (`src/runtime/json.rs`), and
 `src/library/json.py` writes it, for the types that the program uses.
 
 Two rare things differ from CPython: a condition such as `(?(1)...)` inside group 1 is an error,
@@ -184,6 +216,11 @@ and the parameter then gets the type from the body. What nothing ever fills hold
 `range(...)` in a loop just counts. Elsewhere it makes an object of the class in
 `src/library/_range.py`, which is also what `range` is as a value.
 
+Loops count with machine numbers, and a power of integers is an integer. `src/powers.rs` finds
+the rare places where the program itself shows that this is not enough, such as `10 ** k` after
+`k = -2`, or `range(2 ** 64, n)`, and calls a function of `_builtins.py` there. Where it cannot
+see that, as with an exponent from `input()`, a negative exponent is an error.
+
 ## Attributes of functions
 
 `f.calls = 0` assigns a variable that belongs to the function: a module variable, or for a
@@ -211,7 +248,17 @@ know little about these features:
   copy with a mark. Only in programs that make such copies, a change of a dict checks for it.
   Objects of classes that can be asked for the whole dict note in a hidden attribute in which order they
   get the others (`ORDER` in `src/semantic/typed.rs`).
+- `__getattribute__` gets a copy for each attribute name that the program reads. In it,
+  `super().__getattribute__(name)` is the plain attribute.
 - A variable that gets a new value after `del` gets another name from there on, and so its own type.
+
+Before that, other modules remove more features from the syntax tree:
+
+- `src/semantic/metaclasses.rs`: the methods of a metaclass become class methods of the classes that
+  use it. Statements after such a class call what was `__new__` and `__init__`, when the class exists already.
+- `src/semantic/supers.rs`: `super()` in a variable, in a function inside of a method, and with arguments.
+- `src/semantic/class_variables.rs`: each call of a function makes its classes anew in Python. If that
+  makes a difference, the variables of such a class move to an object that each call makes.
 
 `src/semantic/attributes.rs` handles attributes whose names are computed. It follows the expression
 for the name back to the texts that it can come from: constants, loops over lists, arguments of
@@ -238,7 +285,12 @@ A generator function becomes two: one that makes the generator object, and one t
 the body from one `yield` to the next. What the body still needs after a `yield` is
 kept in the object, see `src/ir/suspend.rs`. Loops over `enumerate(x)` and similar
 calls, and calls such as `sum(x for x in y)`, need no object. Coroutines are generators
-too, which the event loop in `src/runtime/rt.rs` runs.
+too. An asynchronous generator is the same object: when its body stops, either there is a value, or
+it waits for something, and then what runs it waits too.
+
+`src/runtime/tasks.rs` has what `asyncio` needs: tasks, futures, timers, `gather` and the event loop,
+whose whole state is in one struct. `src/library/asyncio.py` builds the rest on top of that, such as
+queues, locks and timeouts. Callbacks and timeouts are tasks too, which the program does not see.
 
 ## Making programs faster
 Cranelift improves the code within a function. Two steps before it work on the IR, so the demo
@@ -273,6 +325,26 @@ the attributes which classes can be part of a circle, and tracks their objects. 
 there are many more of them than after the last search, the runtime looks for those
 that only other tracked objects refer to, and frees them; see `collect_circles` in
 `src/runtime/rt.rs`. Programs without such classes do not pay for this.
+
+A circle can lead through a generator that waits at a `yield`. Its compiled code knows what it owns in each
+state: `src/ir/suspend.rs` notes this (`Function.owned`), and the description of the generator tells the runtime.
+Tasks can be part of a circle too (`visit_task`), but asynchronous generators are not searched.
+
+### `__del__` and weak references
+
+Releasing a value never runs code of the program, since compiled code relies on that in many places.
+Instead, `free_object` puts an object with `__del__` in a queue, and compiled code calls
+`py_checkpoint` where the program can run code: after statements, around calls, and after expressions
+that freed something (`src/ir/finalizers.rs`). `src/runtime/finalizers.rs` then calls the methods. An object
+that is still unused after that is freed, and one that `__del__` stored somewhere lives on.
+
+- `Checkpoints` in `src/ir/finalizers.rs` decides how much of this a program gets. Without `__del__`,
+  `weakref` and circles through generators there is none, and the generated code is the same as if this did not exist.
+- Variables of a function that an exception leaves go to the exception, because in CPython its traceback keeps them.
+- At the end of the program, `py_finish` runs what `weakref.finalize` registered, looks for circles,
+  and finalizes the other objects in the order in which they were made.
+- The attribute `_weakref_to` in `src/library/weakref.py` does not own its object. The object has a list of the
+  attributes that refer to it, in a hidden part before its header that only classes of such objects have.
 
 ## Errors
 

@@ -39,7 +39,7 @@ pub(super) fn inline(functions: &mut [Function]) {
 
 fn copy(function: &Function) -> Function {
     let blocks = function.blocks.iter().map(|b| Block { instructions: b.instructions.clone(), terminator: b.terminator });
-    Function { name: function.name.clone(), locals: function.locals.clone(), blocks: blocks.collect(), ..*function }
+    Function { name: function.name.clone(), locals: function.locals.clone(), blocks: blocks.collect(), owned: Vec::new(), ..*function }
 }
 
 /// The number of instructions that become machine code of their own.

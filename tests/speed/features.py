@@ -2,19 +2,23 @@
 # RustPython and compares the times. Every function returns a number that depends on its
 # work, so the results can be compared too.
 import asyncio
+import hashlib
 import itertools
 import json
 import math
 import random
 import re
+import string
 import struct
 import time
-from collections import Counter, defaultdict, deque
+from collections import Counter, UserDict, UserList, defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from decimal import Decimal
+from fractions import Fraction
 from functools import lru_cache, singledispatch
+from statistics import NormalDist
 
 random.seed(1)
 NUMBERS = [random.random() for _ in range(20000)]
@@ -413,6 +417,13 @@ def bytes_index():
     return n
 
 
+def bytes_slices():
+    n = 0
+    for i in range(50000):
+        n += len(BYTES[i % 512:i % 512 + 100])
+    return n
+
+
 def generators():
     n = 0
     for i in numbers(200000):
@@ -471,6 +482,43 @@ def json_loads():
 
 def json_dumps():
     return len(json.dumps(LOADED))
+
+
+def json_hooks():
+    found = json.loads(RECORDS, object_hook=lambda item: item["id"], parse_float=lambda text: len(text))
+    return sum(found) + len(json.dumps([Decimal(i) for i in range(500)], default=str))
+
+
+def user_containers():
+    found = UserDict()
+    items = UserList()
+    for i in range(3000):
+        found[i % 500] = found.get(i % 500, 0) + i
+        items.append(i)
+    return sum(found.values()) + len(items) + items[-1]
+
+
+def string_formatter():
+    formatter = string.Formatter()
+    return sum([len(formatter.format("{0:>5} {name!r} {}".replace("{}", "{1}"), i, i * 2, name="x")) for i in range(1000)])
+
+
+def normal_dist():
+    shape = NormalDist(100, 15)
+    return round(sum([shape.cdf(i) + shape.inv_cdf((i + 1) / 2002) for i in range(2000)]))
+
+
+def blake2_hash():
+    return sum([int(hashlib.blake2b(BYTES * 20).hexdigest()[:8], 16) for _ in range(10)])
+
+
+def shake_hash():
+    return sum([int(hashlib.shake_128(BYTES * 20).hexdigest(4), 16) for _ in range(10)])
+
+
+def mixed_number_keys():
+    counts = {Fraction(i): i for i in range(300)}
+    return sum([counts.get(i, 0) for i in range(600)])
 
 
 def json_reading():
@@ -625,6 +673,72 @@ def coroutines():
     return asyncio.run(wait_for_all(3000))
 
 
+async def count_slowly(n):
+    for i in range(n):
+        yield i
+
+
+async def add_slowly(n):
+    return sum([i async for i in count_slowly(n) if i % 3])
+
+
+def async_generators():
+    return asyncio.run(add_slowly(30000))
+
+
+async def put_numbers(queue, n):
+    for i in range(n):
+        await queue.put(i)
+    await queue.put(-1)
+
+
+async def through_queue(n):
+    queue = asyncio.Queue(10)
+    task = asyncio.create_task(put_numbers(queue, n))
+    total = 0
+    while (number := await queue.get()) >= 0:
+        total += number
+    await task
+    return total
+
+
+def async_queue():
+    return asyncio.run(through_queue(10000))
+
+
+async def add_locked(lock, semaphore, totals, n):
+    for i in range(n):
+        async with semaphore, lock:
+            totals[0] += i
+            await asyncio.sleep(0)
+
+
+async def share_lock(n):
+    lock = asyncio.Lock()
+    semaphore = asyncio.Semaphore(3)
+    totals = [0]
+    async with asyncio.TaskGroup() as group:
+        for i in range(10):
+            group.create_task(add_locked(lock, semaphore, totals, n))
+    return totals[0]
+
+
+def async_locks():
+    return asyncio.run(share_lock(200))
+
+
+async def with_timeouts(n):
+    total = 0
+    for i in range(n):
+        async with asyncio.timeout(100):
+            total += await asyncio.wait_for(later(i), 50)
+    return total
+
+
+def async_timeouts():
+    return asyncio.run(with_timeouts(2000))
+
+
 class Setting:
     def __init__(self, name, value):
         self.name = name
@@ -742,6 +856,7 @@ measure("fstrings", fstrings)
 measure("floats_to_text", floats_to_text)
 measure("text_to_numbers", text_to_numbers)
 measure("bytes_index", bytes_index)
+measure("bytes_slices", bytes_slices)
 measure("generators", generators)
 measure("generator_expressions", generator_expressions)
 measure("map_and_filter", map_and_filter)
@@ -751,6 +866,13 @@ measure("exceptions", exceptions)
 measure("try_without_error", try_without_error)
 measure("json_loads", json_loads)
 measure("json_dumps", json_dumps)
+measure("json_hooks", json_hooks)
+measure("user_containers", user_containers)
+measure("string_formatter", string_formatter)
+measure("normal_dist", normal_dist)
+measure("blake2_hash", blake2_hash)
+measure("shake_hash", shake_hash)
+measure("mixed_number_keys", mixed_number_keys)
 measure("json_reading", json_reading)
 measure("regex_findall", regex_findall)
 measure("regex_match", regex_match)
@@ -769,6 +891,10 @@ measure("decimals", decimals)
 measure("random_numbers", random_numbers)
 measure("math_functions", math_functions)
 measure("coroutines", coroutines)
+measure("async_generators", async_generators)
+measure("async_queue", async_queue)
+measure("async_locks", async_locks)
+measure("async_timeouts", async_timeouts)
 measure("asked_attributes", asked_attributes)
 measure("attributes_of_objects", attributes_of_objects)
 measure("types_of_values", types_of_values)

@@ -283,6 +283,18 @@ fn uses_name(body: &[ast::Stmt], name: &str) -> bool {
     })
 }
 
+/// Whether the statements use a variable for more than comparing it with None.
+fn needs_value(body: &[ast::Stmt], name: &str) -> bool {
+    fn within(e: &ast::Expr, name: &str) -> bool {
+        match &e.kind {
+            ast::ExprKind::Is { left, right, .. } if matches!(right.kind, ast::ExprKind::None) && matches!(&left.kind, ast::ExprKind::Name(known) if known == name) => false,
+            ast::ExprKind::Name(known) | ast::ExprKind::Call { function: known, .. } if known == name => true,
+            _ => e.children().into_iter().any(|child| within(child, name)),
+        }
+    }
+    any_statement(body, &|stmt| matches!(stmt.kind, ast::StmtKind::FunctionDef(_)) || stmt.parts().0.into_iter().any(|e| within(e, name)))
+}
+
 /// Whether an `__exit__` method with this body never returns anything true.
 fn never_suppresses(body: &[ast::Stmt]) -> bool {
     !any_statement(body, &|stmt| match &stmt.kind {
@@ -452,6 +464,10 @@ impl Analyzer<'_> {
         let made = match name {
             "__traceback__" => "_traceback_of",
             "__notes__" => "_notes_of",
+            "name" if class.is_a(self.builtin_class("ImportError")) => "_import_name",
+            "msg" if class.is_a(self.builtin_class("ImportError")) => "_import_text",
+            "name_from" if class.is_a(self.builtin_class("ImportError")) => "_import_name_from",
+            "path" if class.is_a(self.builtin_class("ImportError")) => "_import_path",
             _ => "",
         };
         if class.0.is_exception && !made.is_empty() && class.field(name).is_none() {
@@ -510,6 +526,8 @@ impl Analyzer<'_> {
             }
         }
         if class.is_a(self.builtin_class("StopIteration")) {
+            // `value` is the first one, however many there are.
+            several = false;
             types.extend(self.exceptions.origins[RESULT].iter().flatten());
         }
         if several {
@@ -851,12 +869,14 @@ impl Analyzer<'_> {
         pos: Pos,
     ) -> Result<Stmt> {
         let at = manager.pos;
+        let (manager, waits) = if let ast::ExprKind::Async(manager) = &manager.kind { (&**manager, true) } else { (manager, false) };
+        let (enters, exits) = if waits { ("__aenter__", "__aexit__") } else { ("__enter__", "__exit__") };
         let mut manager = self.expr(cx, manager)?;
         self.soften(&mut manager);
         let class = match manager.ty {
             Type::Class(class) => Some(class),
             Type::Unknown => None,
-            ty => return err(at, format!("'with' needs an object with __enter__ and __exit__, not {ty}")),
+            ty => return err(at, format!("'with' needs an object with {enters} and {exits}, not {ty}")),
         };
         let hidden = |what: &str| format!("{what}@{}:{}", at.line, at.col);
         let (object, kind, error) = (hidden("with"), hidden("type"), hidden("error"));
@@ -874,7 +894,10 @@ impl Analyzer<'_> {
         let mut value = nothing(Type::Unknown);
         if class.is_some() {
             let object = self.load(cx, &object, at)?;
-            value = self.invoke(cx, object, "__enter__", Given::plain(Vec::new()), 0, at)?;
+            value = self.invoke(cx, object, enters, Given::plain(Vec::new()), 0, at)?;
+            if waits {
+                value = self.wait_for(cx, value, at)?;
+            }
         }
         enter.push(match target {
             Some(target) => {
@@ -894,17 +917,27 @@ impl Analyzer<'_> {
         if let Some(class) = class {
             let object = self.load(cx, &object, at)?;
             let mut args = vec![self.load(cx, &kind, at)?, self.load(cx, &error, at)?];
+            // The class itself is only needed for some uses, and comes from the error.
+            let needs_class = |def: &ast::FunctionDef| def.params.get(1).is_some_and(|param| !matches!(param.kind, ast::ParamKind::Rest) && needs_value(&def.body, &param.name));
+            if self.methods_named(class, exits).any(needs_class) {
+                let function = format!("_class_or_none{MODULE_MARK}_builtins");
+                let error = self.load(cx, &error, at)?;
+                args[0] = self.call_directly(cx, &function, None, Some(Given::plain(vec![error])), at)?;
+            }
             // Making the traceback takes time, which most methods do not need.
             let uses = |def: &ast::FunctionDef| def.params.last().is_some_and(|param| uses_name(&def.body, &param.name));
-            args.push(if self.methods_named(class, "__exit__").any(uses) {
+            args.push(if self.methods_named(class, exits).any(uses) {
                 let function = format!("_traceback_or_none{MODULE_MARK}_builtins");
                 let error = self.load(cx, &error, at)?;
                 self.call_directly(cx, &function, None, Some(Given::plain(vec![error])), at)?
             } else {
                 nothing(Type::None)
             });
-            exit = self.invoke(cx, object, "__exit__", Given::plain(args), 0, at)?;
-            suppresses = !self.methods_named(class, "__exit__").all(|def| never_suppresses(&def.body));
+            exit = self.invoke(cx, object, exits, Given::plain(args), 0, at)?;
+            if waits {
+                exit = self.wait_for(cx, exit, at)?;
+            }
+            suppresses = !self.methods_named(class, exits).all(|def| never_suppresses(&def.body));
         }
         cx.flow = if suppresses { join(after, before) } else { after };
         let exit = Expr { kind: ExprKind::Truthy(Box::new(exit)), ty: Type::Bool, pos: at };

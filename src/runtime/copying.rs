@@ -22,7 +22,7 @@ unsafe fn family(class: usize) -> Vec<(&'static str, usize)> {
 
 unsafe fn nature_of(class: usize) -> Nature {
     let data = class_data(class);
-    if data.function.is_some() {
+    if data.function.is_some() || data.hooks[HOOK_LOST].is_some() {
         return Nature::Shared;
     }
     let natures = family(class).into_iter().map(|(name, _)| match name {

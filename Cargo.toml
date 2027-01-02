@@ -27,6 +27,7 @@ cranelift-frontend = "0.139"
 cranelift-module = "0.139"
 cranelift-native = "0.139"
 cranelift-object = "0.139"
+object = { version = "0.40", default-features = false, features = ["read_core", "coff", "elf"] }
 
 # In a browser there is no host to generate code for, so the playground always
 # shows code for x86-64.

@@ -1,0 +1,20 @@
+[1, 2]
+[('a', 1)]
+[0, 1, 4]
+['1', '2']
+['a', 'b']
+[3, 2, 1]
+[(1, 2)]
+[3, 4]
+[1, 2]
+[(0, 'x'), (1, 'y')]
+1
+2
+iter() returned non-iterator of type 'int'
+iter() returned non-iterator of type 'list'
+iter() returned non-iterator of type 'int'
+iter() returned non-iterator of type 'list'
+[]
+[1] [2, 3]
+1 2
+1 2 True {1, 2} [('a', 1)]

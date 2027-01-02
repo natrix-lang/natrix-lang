@@ -1,0 +1,19 @@
+open db
+DB
+close db
+open x
+close x
+key 'boom'
+0
+1
+gen closed
+{'a': 1, 'b': 2}
+0
+gen closed
+thrown t
+[]
+[0.01] 1
+[0.2] 0
+0.01
+0.2
+as_completed timeout

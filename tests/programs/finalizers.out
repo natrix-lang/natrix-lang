@@ -1,0 +1,69 @@
+del 1
+temp 1
+in f
+del fx
+del fy
+del fz
+del l3
+del l2
+del l1
+-- clear
+del l2
+del l1
+-- slice
+del l3
+-- rebound
+del t2
+del t1
+-- tuple
+del d1
+-- set item
+del d2
+-- del item
+del d1b
+-- dict
+del b1
+del b2
+del b3
+-- box
+del x2
+del x1
+del x3
+-- box2
+handler bad
+del arg
+del h local
+after handler
+handler2
+del arg
+del h local
+after 2
+k karg
+del karg
+k end
+--
+del c1
+del c2
+['c1', 'c2']
+del 0
+loop done
+resurrect
+saved True
+gone
+circle
+del p
+del q
+2
+1
+3
+gen closing
+del gen local
+-- gen
+end
+del 1
+del global1
+del global2
+del global3
+del global0
+del circ1
+del circ2

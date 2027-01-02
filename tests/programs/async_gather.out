@@ -1,0 +1,13 @@
+value
+2 xy
+[1, 'x', 2.5]
+[1, ValueError('no')]
+error no
+True False False
+cancelled True True
+timeout
+7
+s
+timeout 2 True
+nice
+1 1 [4]

@@ -79,8 +79,9 @@ objects. `python benchmarks/run.py --pypy PROGRAM` repeats the comparison.
 
 ## Install
 
-You need [Rust](https://rustup.rs), also to *use* the compiler: `rustc` links the
-programs.
+You need [Rust](https://rustup.rs) to install the compiler. On Windows and Linux with an
+x86-64 processor, it does not need Rust afterwards: it contains the finished runtime, and adds
+your program to it. On other systems, and for modules for CPython, `rustc` links the programs.
 
 ```
 cargo install --git https://github.com/natrix-lang/natrix-lang natrix-lang
@@ -99,7 +100,8 @@ natrix build|run --traceback ...         show the calls that led to an error, se
 natrix emit tokens|ast|ir|clif|asm FILE.py   print a stage of the compiler
 ```
 
-The first build takes a few seconds longer, because it compiles the runtime library.
+Where `rustc` links the programs, the first build takes a few seconds longer, because it
+compiles the runtime library.
 
 An error that nothing catches ends the program with a traceback, like in Python. Programs without
 any `try`, `with` or generator show only the line of the error, as they contain no checks for errors
@@ -171,7 +173,12 @@ with FastAPI.
 - generators: `yield`, `yield from`, `send`, `throw`, `close`, generator expressions, `iter`
   and `next`, also `iter(function, value)`; attributes of generators such as `gi_running`, but not `gi_code`; `enumerate`, `zip`, `map`, `filter`, `reversed` and the views of a dict also
   as values
-- `async def`, `await`, and `asyncio` with `run`, `create_task`, `gather` and `sleep`
+- `async def`, `await`, `async for`, `async with`, asynchronous generators and comprehensions
+- `asyncio`: tasks and futures with `cancel`, callbacks and names; `gather`, `wait`, `wait_for`, `timeout`,
+  `as_completed`, `shield`, `TaskGroup`; `Queue`, `LifoQueue`, `PriorityQueue`, `Lock`, `Event`, `Condition`,
+  `Semaphore`, `Barrier`; of the event loop only `time`, `create_task`, `create_future`, `call_soon`,
+  `call_later` and `call_at`. Without `Runner`, `to_thread`, `loop.run_until_complete`, network streams and
+  processes. If all tasks wait for each other, that is an error, where CPython waits forever
 - `if`/`elif`/`else`, `while`, `for` over ranges, lists, tuples, strings, dicts,
   `enumerate`, `zip` and `reversed`, `break`, `continue`, loop `else`
 - `match` with all kinds of patterns. `__match_args__` must be written out in the class
@@ -182,12 +189,19 @@ with FastAPI.
   `type` and `issubclass` as values; attributes of functions, such as `f.__doc__`, `f.calls = 0`,
   `del f.calls` and `f.__dict__`
 - default values, keyword arguments, `*args`, `**kwargs`, `f(*items)`, `f(**options)`
+- containers that hold others like themselves, such as `[1, [2, [3]]]` made by a parser, or a
+  tree of dicts. Lists and dicts that hold themselves are never freed
 - classes: attributes, methods, class variables, inheritance also from several classes,
   overriding, `super()`, `isinstance`, `issubclass`, `type(x)`, `is`;
   `@property` with setter and deleter, `@staticmethod`, `@classmethod` and other
   decorators of methods and classes; classes in
   classes and functions; new attributes from outside, as in `obj.x = 1`;
   other code in a class body; options of a class, as in `class A(B, kind=1)`
+- classes in functions. Each call makes its own class variables where the compiler can tell which ones
+  are meant; where it cannot, such as with `cls.x`, all calls share them, and there usually is a warning
+- metaclasses with `__new__`, `__init__`, `__call__`, methods and properties for the classes, and
+  `len(Class)`, `Class[key]`, `item in Class`, iteration and texts. In `__new__`, the namespace can
+  only be changed with `namespace["name"] = value`; `type(name, bases, dict)` is not possible
 - `getattr(obj, "x")`, `getattr(obj, "x", 0)` and `hasattr(obj, "x")`, also with a computed
   name, and `setattr` and `delattr` as statements.
   The compiler works out which names are possible; for a new attribute with a name that it
@@ -203,7 +217,11 @@ with FastAPI.
   `filename` of an `OSError`, `value` of `StopIteration`, `code` of `SystemExit`; every
   runtime error except running out of memory can be caught; `add_note`, `__traceback__`,
   `with_traceback`, `sys.exc_info()`; `ExceptionGroup` and `except*`
-- special methods: `__new__`, `__init__`, `__init_subclass__`, `__setattr__`, `__delattr__`, `__str__`, `__repr__`, `__eq__`, `__lt__` and the
+- `__del__`, which runs when the last reference goes, as in CPython, also for circles; `gc.collect()`,
+  `gc.enable()`, `gc.disable()`, `gc.isenabled()`; from `weakref`: `ref` with a callback, `WeakValueDictionary`,
+  `WeakKeyDictionary`, `WeakSet`, `finalize` and `getweakrefcount`. A list that holds itself,
+  as after `a.append(a)`, is never freed
+- special methods: `__new__`, `__init__`, `__init_subclass__`, `__setattr__`, `__delattr__`, `__getattribute__`, `__str__`, `__repr__`, `__eq__`, `__lt__` and the
   other comparisons, `__hash__`, `__len__`, `__bool__`, `__contains__`,
   `__getitem__`, `__setitem__`, `__delitem__` (also with slices), `__getattr__`, `__iter__`, `__next__`,
   `__reversed__`, `__call__`, `__enter__`, `__exit__`, `__format__`, `__int__`,
@@ -212,8 +230,11 @@ with FastAPI.
   in-place forms; they can return `NotImplemented`
 - modules: `import` of your own files and packages, also in functions and blocks; `except ImportError`
   for modules and names that do not exist; `math` and `cmath`; most of `random`, `time`, `os` and
-  `os.path`; parts of `sys`; `deque`, `Counter`, `defaultdict` and `OrderedDict` from
-  `collections`; most of `itertools`; `datetime` with fixed time zones
+  `os.path`; parts of `sys`; `deque`, `Counter`, `defaultdict`, `OrderedDict`, `UserDict` and `UserList` from
+  `collections`; most of `itertools`; `datetime` with time zones;
+  `zoneinfo`, which needs the files of the system, or on Windows the Python package `tzdata`.
+  A module can get another name, as in `lib = json` or `lib = importlib.import_module("json")`, but it is no value
+  that a function can take or a list can hold
 - annotations, which only help to type empty containers; type parameters, as in `def first[T](...)`,
   `class Box[T]:` and `Box[int](1)`; `type Pair = ...` and other names for types, in annotations and
   `isinstance`; from `typing`: `TypeVar`, `Generic`, `Protocol`, `TypedDict`, `NewType`, `cast`,
@@ -222,6 +243,7 @@ with FastAPI.
 - `namedtuple` and `typing.NamedTuple` at the top level of a file, with the names of the fields written out
 - `dataclasses`: `@dataclass` with its options except `weakref_slot`, `field`, `asdict`, `astuple`, `replace`, `fields`,
   `is_dataclass`, `InitVar` and `KW_ONLY`. Only constant defaults can be read from the class, as in `Point.x`.
+  `Point = make_dataclass("Point", [...])` works at the top level of a file, with the fields written out.
   Defaults cannot use other fields, and `asdict` does not work for classes that contain themselves
 - `enum`: `Enum`, `IntEnum`, `StrEnum`, `Flag`, `IntFlag`, `auto` and `unique`, also with `str` or `int` as a base
   class; `Enum("Color", "RED GREEN")` at the top level of a file; not `__new__`
@@ -232,25 +254,24 @@ with FastAPI.
 - `copy`, also of objects that refer to themselves, but without `__copy__` and `__deepcopy__`; `pathlib`, where
   `PurePath` is the same as `Path`; `glob`, `fnmatch`, and parts of `shutil` and `tempfile`
 - `csv` with the three dialects that Python has; `base64`; `binascii`;
-  `hashlib` with MD5, SHA-1, SHA-2 and SHA-3; `struct`, `uuid`, `secrets`
-- `fractions`; `statistics` of integers and floats, without `NormalDist`, `kde` and `median_grouped`;
-  `contextmanager`, `suppress`, `closing`, `nullcontext`, `redirect_stdout`, `redirect_stderr`, `chdir` and
+  `hashlib` with MD5, SHA-1, SHA-2, SHA-3, SHAKE and BLAKE2 (`new` too, but without `last_node`); `struct`, `uuid`, `secrets`
+- `fractions`; `statistics` of integers and floats, with `NormalDist`, but without `kde` and `median_grouped`;
+  `contextmanager`, `suppress`, `closing`, `aclosing`, `asynccontextmanager`, `nullcontext`, `redirect_stdout`, `redirect_stderr`, `chdir` and
   `ExitStack` from `contextlib`
-- `decimal` with contexts, rounding and signals. A `Decimal` or `Fraction` and an equal integer cannot be
-  keys of one dict or set; the program stops with an error then
+- `decimal` with contexts, rounding and signals
 - `argparse` with groups, subcommands and the messages of Python; `logging` with handlers, formatters,
   filters and `basicConfig`; `warnings`; `traceback`; `pprint`; `difflib`; `unittest` with its command line
-- `subprocess`: `run`, `Popen`, `call`, `check_output` and others, with UTF-8 for text; `queue`, where waiting
+- `subprocess`: `run`, `Popen`, `call`, `check_output` and others, with UTF-8 for text if there is no `encoding`; `queue`, where waiting
   for something that cannot come is an error, as there is only one thread
 - not `threading`, `multiprocessing` and `concurrent.futures`: two threads cannot use the objects of a compiled
   program at the same time. `asyncio` works
-- `bisect`, `heapq` and `textwrap`; `string` without `Formatter`; `operator` without `length_hint`, and
+- `bisect`, `heapq` and `textwrap`; `string` with `Formatter`; `operator` without `length_hint`, and
   with `attrgetter` and `methodcaller` of names that are written out
 - regular expressions: most of `re`, except for patterns of bytes, `\N{...}`
   and `Match.regs`. If a pattern has several groups, `findall` needs one that is a constant.
   Patterns that keep CPython busy for years end soon
-- `json`: `loads`, `load`, `dumps`, `dump` and `JSONDecodeError`, but not `cls`, `object_hook`
-  and the other hooks of `loads`. Loaded data can be changed, but only hold what JSON can have:
+- `json`: `loads`, `load`, `dumps`, `dump` and `JSONDecodeError`, also with `object_hook` and
+  the other hooks, `default`, `cls`, `JSONEncoder` and `JSONDecoder`. Loaded data can be changed, but only hold what JSON can have:
   no tuples, sets or objects, and only strings as keys
 - text and binary files: `open`, `with`, `for line in f`, `next(f)`, `read`, `readline`, `write`, `seek`,
   `truncate`, `buffer`, `detach` and others; `io.StringIO`, `io.BytesIO` and `io.UnsupportedOperation`; the encodings UTF-8, UTF-16, UTF-32,

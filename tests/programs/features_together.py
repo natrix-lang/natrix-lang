@@ -1,76 +1,127 @@
-from __future__ import annotations
-import copy, heapq, operator
-from dataclasses import dataclass
-from fractions import Fraction
-from contextlib import contextmanager, suppress
-from typing import Protocol, TypeVar, Generic, TypedDict
-from collections.abc import Callable, Iterator
-T = TypeVar("T")
-type Pair[A] = tuple[A, A]
-class Shape(Protocol):
-    def area(self) -> float: ...
-@dataclass
-class Square:
-    side: float
-    def area(self) -> float: return self.side ** 2
-@dataclass
-class Circle:
-    r: float
-    def area(self) -> float: return 3 * self.r ** 2
-class Box(Generic[T]):
-    def __init__(self, item: T): self.item = item
-    def get(self) -> T: return self.item
-class Stack[U]:
-    def __init__(self) -> None: self.items: list[U] = []
-    def push(self, x: U) -> None: self.items.append(x)
-def describe(shape: Square | Circle | None) -> str:
-    match shape:
-        case Square(side=s) if s > 2: return f"big {s}"
-        case Square(s): return f"square {s}"
-        case Circle(r=r): return f"circle {r}"
-        case None: return "none"
-for s in [Square(1.0), Square(3.0), Circle(2.0), None]: print(describe(s), describe(copy.deepcopy(s)))
-def total(shapes: list[Square]) -> float: return sum([s.area() for s in shapes])
-print(total([Square(1.0), Square(2.0)]), Box[int](3).get(), copy.copy(Box("a")).get())
-st = Stack[int](); st.push(4); print(copy.deepcopy(st).items)
-import sys
-if len(sys.argv) < 100:
-    def pick(x): return x * 2
-    class Local: kind = "a"
-else:
-    def pick(x): return x * 3
-    class Local: kind = "b"
-print(pick(4), Local.kind)
-try:
-    from math import cbrt
-except ImportError:
-    def cbrt(x): return 0
-def push(h, x): heapq.heappush(h, x)
-h: list[int] = []
-for x in [3, 1, 2]: push(h, x)
-print(h)
-@contextmanager
-def tag(name: str) -> Iterator[str]:
-    print("<", name); yield name; print(">", name)
-with tag("a") as a:
-    match a:
-        case "a" | "b" as got: print("got", got)
-        case _: print("no")
-with suppress(KeyError):
-    def inner(): raise KeyError("x")
-    inner()
-def num(x: int | Fraction) -> str:
-    match x:
-        case 0: return "zero"
-        case int(): return "int"
-        case Fraction(numerator=1): return "one over"
-        case Fraction(): return "fraction"
-print(num(0), num(5), num(Fraction(1, 3)), num(Fraction(2, 3)))
-class P(TypedDict):
-    x: int
-p: P = {"x": 1}
-q = copy.deepcopy(p); q["x"] = 2
-match q:
-    case {"x": v}: print(v, p)
-match (1, [2, 3]):
-    case (a1, [b1, *rest]): print(a1, b1, rest)
+# What two batches changed at the same time: comparing in containers, None, cycles,
+# __del__, nested types and the class that __exit__ gets.
+import gc
+import weakref
+
+
+class Point:
+    def __init__(self, x):
+        self.x = x
+
+    def __eq__(self, other):
+        if other is None:
+            return self.x == 0
+        if not isinstance(other, Point):
+            return NotImplemented
+        return self.x == other.x
+
+    def __hash__(self):
+        return hash(self.x)
+
+
+class Near(Point):
+    def __eq__(self, other):
+        if isinstance(other, int):
+            return self.x == other
+        if other is None:
+            return False
+        return isinstance(other, Point) and abs(self.x - other.x) < 2
+
+
+class Plain:
+    def __init__(self, x):
+        self.x = x
+
+
+class Never:
+    def __eq__(self, other):
+        return False
+
+
+points = [Point(1), Point(2), None]
+print(Point(2) in points, Point(3) in points, points.index(Point(2)), None in points, points.count(None))
+print(Point(0) == None, None == Point(0), [Point(0)] == [None], [None] == [Point(0)], [Point(1)] == [None])
+print(5 in [Near(5)], [Near(1)] == [Point(2)], [Point(1)] == [Near(2)], Near(1) in [Point(2)], {Point(1): "a"}[Point(1)])
+never = Never()
+print(never in [never], never == never, [never] == [never], never != never, [Plain(1)] == [Plain(1)])
+
+
+class Node:
+    gone = []
+
+    def __init__(self, name):
+        self.name = name
+        self.links = []
+        self.table = {}
+
+    def __del__(self):
+        Node.gone.append(self.name)
+
+
+def circle(size):
+    nodes = [Node(f"n{i}") for i in range(size)]
+    for i, node in enumerate(nodes):
+        node.links.append([nodes[(i + 1) % size]])
+        node.table["next"] = (i, nodes[(i + 2) % size])
+    return weakref.ref(nodes[0])
+
+
+ref = circle(4)
+gc.collect()
+print(ref() is None, sorted(Node.gone))
+
+
+def nest(depth):
+    value = [Node("deep")]
+    for i in range(depth):
+        value = [value, i]
+    return value
+
+
+Node.gone.clear()
+tree = nest(50)
+print(len(Node.gone), len(tree))
+del tree
+gc.collect()
+print(Node.gone)
+
+
+class Guard:
+    def __init__(self, *kinds):
+        self.kinds = kinds
+        self.node = Node("guard")
+
+    def __enter__(self):
+        return self.node
+
+    def __exit__(self, kind, error, trace):
+        return kind is not None and issubclass(kind, self.kinds)
+
+
+def guarded():
+    with Guard(KeyError, IndexError) as node:
+        node.links.append([node])
+        raise KeyError(node.name)
+
+
+Node.gone.clear()
+guarded()
+gc.collect()
+print(Node.gone)
+
+
+def numbers():
+    node = Node("generator")
+    try:
+        yield from (node.name, 1)
+        yield [node.name, [2, [3]]]
+    finally:
+        print("closed")
+
+
+Node.gone.clear()
+it = numbers()
+print(next(it))
+del it
+gc.collect()
+print(Node.gone)

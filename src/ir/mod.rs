@@ -21,6 +21,7 @@
 //!   Operands always are, from [`Lowering::operand`] to [`Lowering::done`].
 
 mod bigint;
+mod finalizers;
 mod generators;
 mod inline;
 mod mixed;
@@ -34,7 +35,9 @@ use crate::error::{plain, with_module, CompileError, Pos, Result};
 use crate::parser::ast::{BinaryOp, CompareOp};
 use crate::runtime::{self as rt, RuntimeFn};
 use crate::semantic::library::{ANY_FILE, BINARY_FILE, FILE};
+use crate::semantic::Equality;
 use crate::semantic::typed::{self, Builtin, Clause, Expr, ExprKind, Field, FunctionKind, Iterable, Method, Passed, Pattern, Stmt, Type, VarRef, View};
+use finalizers::{Checkpoints, Plan};
 use instruction::*;
 use std::collections::HashMap;
 use unwind::{Loop, Scope, Unwinding};
@@ -45,9 +48,10 @@ pub fn lower(program: &typed::Program, files: &[(u32, String)], sources: &[(u32,
     // Each global is followed by its "is assigned" flag.
     let globals: Vec<Ty> = program.globals.iter().flat_map(|v| [machine_type(v.ty), Ty::Bool]).collect();
     let mut strings = Vec::new();
+    let plan = Plan::new(program);
     let mut lower_all = |with_classes: bool| {
         strings.clear();
-        let lower = |f| Lowering::function(program, (files, sources), f, &mut strings, with_classes);
+        let lower = |f| Lowering::function(program, &plan, (files, sources), f, &mut strings, with_classes);
         program.functions.iter().map(lower).collect::<Result<Vec<_>>>()
     };
     // The library mentions exceptions, so all programs have their classes. Most small
@@ -61,7 +65,7 @@ pub fn lower(program: &typed::Program, files: &[(u32, String)], sources: &[(u32,
     if with_classes {
         functions = lower_all(true)?;
     }
-    generators::split(program, &mut functions, &globals, &mut strings);
+    generators::split(program, &plan, &mut functions, &globals, &mut strings);
     inline::inline(&mut functions);
     functions.iter_mut().for_each(|function| loops::improve(function, &globals));
     Ok(Module { functions, globals, strings, exported: None })
@@ -78,7 +82,7 @@ fn machine_type(ty: Type) -> Ty {
         Type::Bool => Ty::Bool,
         Type::Big | Type::Complex | Type::Str | Type::Bytes | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Frozen(_) => Ty::Ptr,
         Type::Tuple(_) | Type::Row(_) | Type::Class(_) | Type::Function(_) => Ty::Ptr,
-        Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Mixed(_) | Type::Json => Ty::Ptr,
+        Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Mixed(_) | Type::Json | Type::Nested(_) => Ty::Ptr,
         // An Unknown variable is one that is never read.
         Type::Int | Type::None | Type::Unknown => Ty::I64,
         // There are three values.
@@ -117,7 +121,7 @@ fn kind(ty: Type) -> i64 {
         Type::View(View::Values, ..) => 12,
         Type::Iterator(_) | Type::Coroutine(_) => 13,
         Type::Task(_) => 14,
-        Type::Mixed(_) | Type::Json => 23,
+        Type::Mixed(_) | Type::Json | Type::Nested(_) => 23,
     }
 }
 
@@ -276,6 +280,7 @@ fn argument_types(method: Method, object: Type, result: Type) -> Vec<Type> {
 
 struct Lowering<'a> {
     program: &'a typed::Program,
+    plan: &'a Plan,
     source: &'a typed::Function,
     strings: &'a mut Vec<Constant>,
     locals: Vec<Ty>,
@@ -309,6 +314,10 @@ struct Lowering<'a> {
     /// Copies of what the function that is being called captures, while its
     /// arguments are prepared.
     carried: Vec<LocalId>,
+    /// What a generator owns at each `yield`, by the block that ends with it.
+    owned: Vec<(BlockId, Vec<(Owner, i64)>)>,
+    /// Whether a new object could start a search for circles at the next checkpoint.
+    has_new: bool,
 }
 
 /// A value with the Python type it represents.
@@ -345,7 +354,8 @@ enum CursorKind<'e> {
     Lines { file: Reg, line: LocalId, pos: Pos },
     Zip(Vec<Cursor<'e>>),
     /// `latest` owns the next item until the loop takes it.
-    Iterator { object: Reg, item: Type, latest: LocalId, pos: Pos },
+    /// `waits` says whether it is an asynchronous generator.
+    Iterator { object: Reg, item: Type, latest: LocalId, waits: bool, pos: Pos },
     Map { inner: Box<Cursor<'e>>, pattern: &'e Pattern, call: &'e Expr, result: VarRef, filter: bool },
     /// The value from [`Lowering::check`] is in `item`.
     Object { next: &'e Expr, stop: usize, item: LocalId },
@@ -475,8 +485,11 @@ fn reaches(expr: &Expr, var: VarRef, reads: bool) -> bool {
             matches!(var, VarRef::Global(_)) || any(args) || captures.iter().any(|(_, value)| reaches(value, var, reads))
         }
         // Other code runs meanwhile.
-        ExprKind::Yield { value: e, .. } | ExprKind::Delegate(e) | ExprKind::Close(e) | ExprKind::Async { arg: e, .. } => {
+        ExprKind::Yield { value: e, .. } | ExprKind::Delegate(e) | ExprKind::Close(e) => {
             matches!(var, VarRef::Global(_)) || reaches(e, var, reads)
+        }
+        ExprKind::Async { arg, other, .. } => {
+            matches!(var, VarRef::Global(_)) || reaches(arg, var, reads) || optional(other)
         }
         ExprKind::YieldEach { clause, .. } => {
             matches!(var, VarRef::Global(_)) || iterable_reaches(&clause.iterable, var, reads)
@@ -515,61 +528,11 @@ fn iterable_reaches(iterable: &Iterable, var: VarRef, reads: bool) -> bool {
     }
 }
 
-/// Which classes, and after them which functions that are values, have objects
-/// that can refer to themselves through others. Can also name some more.
-fn circular(program: &typed::Program) -> Vec<bool> {
-    fn collect(ty: Type, program: &typed::Program, out: &mut Vec<usize>) {
-        match ty {
-            Type::Class(class) => {
-                let family = program.classes.iter().enumerate().filter(|(_, other)| other.info.is_a(class));
-                out.extend(family.map(|(id, _)| id));
-            }
-            Type::Function(all) => out.extend(all.0.iter().map(|info| program.classes.len() + info.id)),
-            Type::List(item) | Type::Set(item) | Type::Frozen(item) | Type::Row(item) | Type::Optional(item) => collect(*item, program, out),
-            Type::Dict(key, value) => {
-                collect(*key, program, out);
-                collect(*value, program, out);
-            }
-            Type::Tuple(items) | Type::Mixed(items) => items.iter().for_each(|item| collect(*item, program, out)),
-            _ => {}
-        }
-    }
-    let of_class = |class: &typed::ClassLayout| {
-        let mut out = Vec::new();
-        if class.info.0.is_exception {
-            program.raised.iter().for_each(|ty| collect(*ty, program, &mut out));
-        }
-        let fields = class.info.0.fields.iter().filter(|(name, _)| !name.is_empty());
-        fields.for_each(|(_, field)| collect(program.fields[*field].ty, program, &mut out));
-        out
-    };
-    let of_function = |function: &typed::FunctionValue| {
-        let mut out = Vec::new();
-        function.captures.iter().for_each(|capture| collect(capture.ty, program, &mut out));
-        out
-    };
-    let refers: Vec<Vec<usize>> =
-        program.classes.iter().map(of_class).chain(program.values.iter().map(of_function)).collect();
-    let mut circular = vec![true; refers.len()];
-    // In a circle, everything refers to something and is referred to.
-    loop {
-        let mut used = vec![false; refers.len()];
-        for (from, to) in refers.iter().enumerate().filter(|(from, _)| circular[*from]) {
-            to.iter().filter(|to| circular[**to] && circular[from]).for_each(|to| used[*to] = true);
-        }
-        let stays = |i: usize| circular[i] && used[i] && refers[i].iter().any(|to| circular[*to]);
-        let next: Vec<bool> = (0..refers.len()).map(stays).collect();
-        if next == circular {
-            return circular;
-        }
-        circular = next;
-    }
-}
-
 impl<'a> Lowering<'a> {
-    fn function(program: &'a typed::Program, (files, sources): (&[(u32, String)], &[(u32, String, i64)]), source: &'a typed::Function, strings: &'a mut Vec<Constant>, with_classes: bool) -> Result<Function> {
+    fn function(program: &'a typed::Program, plan: &'a Plan, (files, sources): (&[(u32, String)], &[(u32, String, i64)]), source: &'a typed::Function, strings: &'a mut Vec<Constant>, with_classes: bool) -> Result<Function> {
         let mut lowering = Lowering {
             program,
+            plan,
             source,
             strings,
             locals: source.locals.iter().map(|v| machine_type(v.ty)).collect(),
@@ -589,10 +552,15 @@ impl<'a> Lowering<'a> {
             errors: Vec::new(),
             call_line: 0,
             carried: Vec::new(),
+            owned: Vec::new(),
+            has_new: false,
         };
         if std::ptr::eq(source, &program.functions[0]) {
             if program.catches {
                 lowering.runtime_void(&rt::CATCH_ERRORS, vec![]);
+            }
+            if plan.checkpoints != Checkpoints::None {
+                lowering.runtime_void(&rt::USE_CHECKPOINTS, vec![]);
             }
             if with_classes {
                 lowering.define_classes();
@@ -657,7 +625,7 @@ impl<'a> Lowering<'a> {
             let ret = source.result();
             if ret.can_be_none() {
                 let none = lowering.none(ret);
-                lowering.release_variables();
+                lowering.release_variables(false);
                 lowering.finish_function(none);
             } else {
                 lowering.terminate(Terminator::Unreachable);
@@ -665,7 +633,7 @@ impl<'a> Lowering<'a> {
         }
         if let Some(unwind) = unwind {
             lowering.current = unwind;
-            lowering.release_variables();
+            lowering.release_variables(true);
             lowering.fail_function();
         }
         if let Some(error) = lowering.errors.pop() {
@@ -674,6 +642,7 @@ impl<'a> Lowering<'a> {
         Ok(Function {
             unwind,
             is_leaf: false,
+            owned: lowering.owned,
             name: source.name.clone(),
             params: source.params,
             locals: lowering.locals,
@@ -691,10 +660,46 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// Tells the runtime what the objects of a class can be compared with in containers.
+    fn define_equality(&mut self, id: Reg, equality: &Equality) {
+        let (function, ty) = match equality {
+            Equality::Asks(function, ty) => (*function, *ty),
+            Equality::Never => return self.runtime_void(&rt::CLASS_EQUALITY_NEVER, vec![id]),
+            Equality::Tuple(fields) => {
+                self.runtime_void(&rt::CLASS_EQUALITY_TUPLE, vec![id]);
+                for field in fields {
+                    let field = self.int(*field as i64);
+                    self.runtime_void(&rt::CLASS_EQUALITY_FIELD, vec![id, field]);
+                }
+                return;
+            }
+        };
+        let function = FuncId(function as u32);
+        let address = self.define(|dst| Instruction::FunctionAddress { dst, function });
+        let is_mixed = self.int(ty.is_mixed() as i64);
+        self.runtime_void(&rt::CLASS_EQUALITY, vec![id, address, is_mixed]);
+        for ty in ty.members() {
+            let details = match ty {
+                // The numbers of the classes that it can have.
+                Type::Class(class) => {
+                    let classes = self.program.classes.iter().enumerate();
+                    classes.filter(|(_, other)| other.info.is_a(class)).map(|(id, _)| id as i64).collect()
+                }
+                Type::Dict(..) => vec![dict_kind(ty)],
+                Type::List(item) | Type::Set(item) | Type::Frozen(item) => vec![kind(*item)],
+                _ => vec![0],
+            };
+            for detail in details {
+                let (kind, detail) = (self.int(kind(ty)), self.int(detail));
+                self.runtime_void(&rt::CLASS_EQUALITY_WITH, vec![id, kind, detail]);
+            }
+        }
+    }
+
     /// Tells the runtime about the classes.
     fn define_classes(&mut self) {
         let program = self.program;
-        let circular = circular(program);
+        let (circular, watched) = (&self.plan.circular, &self.plan.watched);
         for (number, class) in program.classes.iter().enumerate() {
             let info = class.info.0;
             let name = self.string(&with_module(&info.name));
@@ -704,10 +709,11 @@ impl<'a> Lowering<'a> {
                 let base = self.int(base.0.id as i64);
                 self.runtime_void(&rt::CLASS_BASE, vec![id, base]);
             }
-            let flags = self.int(!info.is_hashable as i64 + 2 * circular[number] as i64);
+            let flags = self.int(!info.is_hashable as i64 + 2 * circular[number] as i64 + 4 * watched[number] as i64);
             self.runtime_void(&rt::CLASS_FLAGS, vec![id, flags]);
             for (name, field) in &info.fields {
-                let ty = if name.is_empty() { Type::Int } else { program.fields[*field].ty };
+                let is_owned = !name.is_empty() && !program.fields[*field].is_weak;
+                let ty = if is_owned { program.fields[*field].ty } else { Type::Int };
                 // The runtime also wants to know what the items are.
                 let items = if name == "@args" { kind(ty.item()) << 8 } else { 0 };
                 let kind = self.int(kind(ty) | items);
@@ -728,14 +734,18 @@ impl<'a> Lowering<'a> {
                 let address = self.define(|dst| Instruction::FunctionAddress { dst, function });
                 self.runtime_void(&rt::CLASS_HOOK, vec![id, index, address, owner]);
             }
+            if let Some(equality) = &class.equality {
+                self.define_equality(id, equality);
+            }
         }
         self.define_arguments();
         for (i, function) in program.values.iter().enumerate() {
             let (name, description) = (self.string(&plain(&function.info.name)), self.string(&plain(&function.info.description)));
             let id = self.function_class(i);
             self.runtime_void(&rt::FUNCTION_DEFINE, vec![id, name, description]);
-            if circular[program.classes.len() + i] {
-                let flags = self.int(2);
+            let number = program.classes.len() + i;
+            if circular[number] || watched[number] {
+                let flags = self.int(2 * circular[number] as i64 + 4 * watched[number] as i64);
                 self.runtime_void(&rt::CLASS_FLAGS, vec![id, flags]);
             }
             for capture in &function.captures {
@@ -999,10 +1009,12 @@ impl<'a> Lowering<'a> {
     /// Calls a compiled function, which takes over the arguments. The result
     /// has the type `ty`.
     fn call(&mut self, function: usize, args: Vec<Reg>, ty: Type) -> Reg {
+        self.checkpoint();
         args.iter().for_each(|arg| self.unhold(*arg));
         self.enter_library(function, self.call_line);
         let result = self.define(|dst| Instruction::Call { dst, function: FuncId(function as u32), args });
         self.check_raised();
+        self.checkpoint();
         // A function that always raises an exception can stand for any other, and
         // seems to return None.
         self.convert((result, self.program.functions[function].ret), ty)
@@ -1040,7 +1052,7 @@ impl<'a> Lowering<'a> {
             Type::View(..) => self.runtime_void(&rt::DICT_RELEASE, vec![value]),
             Type::Iterator(_) | Type::Coroutine(_) => self.runtime_void(&rt::GENERATOR_RELEASE, vec![value]),
             Type::Task(_) => self.runtime_void(&rt::TASK_RELEASE, vec![value]),
-            Type::Mixed(_) | Type::Json => self.runtime_void(&rt::MIXED_RELEASE, vec![value]),
+            Type::Mixed(_) | Type::Json | Type::Nested(_) => self.runtime_void(&rt::MIXED_RELEASE, vec![value]),
             _ => {}
         }
     }
@@ -1075,7 +1087,12 @@ impl<'a> Lowering<'a> {
     /// Like [`Self::operand_before`]. If `hooks` is set, the use of the value may
     /// call methods of the program, which can change globals and lists.
     fn operand_unless(&mut self, hooks: bool, expr: &Expr, later: &[&Expr]) -> Operand {
-        let stable = !hooks && !later.iter().any(|e| has_effects(e));
+        let operand = self.borrowed(hooks, expr, later);
+        self.settle(expr, operand)
+    }
+
+    fn borrowed(&mut self, hooks: bool, expr: &Expr, later: &[&Expr]) -> Operand {
+        let stable = !hooks && !later.iter().any(|e| self.has_effects(e));
         let (reg, owned) = match &expr.kind {
             ExprKind::Str(text) => (self.string(text), false),
             ExprKind::BigInt(digits) => (self.constant(Constant::Number(digits.clone())), false),
@@ -1187,17 +1204,33 @@ impl<'a> Lowering<'a> {
 
     /// Releases what the function's variables own, just before it returns. The
     /// top-level code does the same for the globals.
-    fn release_variables(&mut self) {
+    fn release_variables(&mut self, has_raised: bool) {
+        let is_program = std::ptr::eq(self.source, &self.program.functions[0]) && !self.program.is_library;
+        if is_program && self.plan.checkpoints == Checkpoints::All {
+            let (first, last) = (self.int(0), self.int(1));
+            self.runtime_void(&rt::FINISH, vec![first]);
+            self.end_globals();
+            self.runtime_void(&rt::FINISH, vec![last]);
+        }
+        let keeps = has_raised && !is_program && self.plan.checkpoints == Checkpoints::All;
         for (i, variable) in self.source.locals.iter().enumerate() {
             if let Some(cell) = self.cells[i] {
                 let cell = self.load(cell);
-                self.runtime_void(&rt::TUPLE_RELEASE, vec![cell]);
+                if keeps {
+                    self.keep(cell, CELL_KIND);
+                } else {
+                    self.runtime_void(&rt::TUPLE_RELEASE, vec![cell]);
+                }
             } else if variable.ty.is_heap() {
                 let value = self.load(LocalId(i as u32));
-                self.release((value, variable.ty));
+                if keeps && finalizers::may_hold_objects(variable.ty) {
+                    self.keep(value, kind(variable.ty));
+                } else {
+                    self.release((value, variable.ty));
+                }
             }
         }
-        if std::ptr::eq(self.source, &self.program.functions[0]) && !self.program.is_library {
+        if is_program {
             for (i, variable) in self.program.globals.iter().enumerate() {
                 if variable.ty.is_heap() {
                     let value = self.read(VarRef::Global(i));
@@ -1227,7 +1260,7 @@ impl<'a> Lowering<'a> {
                 _ => return None,
             }
         };
-        if self.is_shared(var) && parts.iter().any(|part| has_effects(part)) {
+        if self.is_shared(var) && parts.iter().any(|part| self.has_effects(part)) {
             return None;
         }
         let mut target = self.load_variable(var, name, checked, first.pos);
@@ -1289,6 +1322,9 @@ impl<'a> Lowering<'a> {
     /// Stores an owned value in an attribute.
     fn store_attribute(&mut self, object: Reg, field: Field, value: Value) {
         let (ty, checked) = (self.program.fields[field.id].ty, self.program.fields[field.id].checked);
+        if self.program.fields[field.id].is_weak {
+            return self.store_weakly(object, field, value);
+        }
         let src = self.convert(value, ty);
         let address = self.attribute_address(object, field);
         let old = ty.is_heap().then(|| self.load_item(address, ty));
@@ -1477,11 +1513,14 @@ impl<'a> Lowering<'a> {
     // ---- Statements ----
 
     fn block(&mut self, body: &'a [Stmt]) {
+        // What came before could be a condition, or assign the variable of a loop.
+        self.checkpoint();
         for stmt in body {
             if self.terminated() {
                 return; // The rest cannot be reached.
             }
             self.statement(stmt);
+            self.after_statement(stmt);
         }
     }
 
@@ -1541,7 +1580,7 @@ impl<'a> Lowering<'a> {
                         if matches!(left.kind, ExprKind::Item)
                             && matches!(target.ty, Type::Str | Type::Bytes)
                             && !self.program.fields[field.id].checked
-                            && !has_effects(right)
+                            && !self.has_effects(right)
                             && avoids_attribute(right, name) => Some(right),
                     _ => None,
                 };
@@ -1566,7 +1605,7 @@ impl<'a> Lowering<'a> {
             }
             Stmt::Extend { target, value }
                 if !matches!(target.kind, ExprKind::Unwrap { .. })
-                    && (has_effects(value) || matches!(target.kind, ExprKind::Attribute { .. })) =>
+                    && (self.has_effects(value) || matches!(target.kind, ExprKind::Attribute { .. })) =>
             {
                 // Python assigns the extended list back to the target. That
                 // shows if evaluating `value` has put another one there.
@@ -2160,7 +2199,7 @@ impl<'a> Lowering<'a> {
                 if item.is_heap() {
                     self.unwinding.scopes.push(Scope::Owned(latest, item));
                 }
-                (CursorKind::Iterator { object, item, latest, pos: iterator.pos }, self.int(0))
+                (CursorKind::Iterator { object, item, latest, waits: iterator.ty.is_async_iterator(), pos: iterator.pos }, self.int(0))
             }
             Iterable::Dict { dict, keys, values } => {
                 let object = own(self, dict);
@@ -2239,9 +2278,14 @@ impl<'a> Lowering<'a> {
                 }
                 return;
             }
-            CursorKind::Iterator { object, item, latest, pos } => {
+            CursorKind::Iterator { object, item, latest, waits, pos } => {
                 let (object, item, latest, pos) = (*object, *item, *latest, *pos);
-                let more = self.advance(object, false, pos);
+                let more = if *waits {
+                    let first = self.runtime_line(&rt::ASYNC_NEXT, vec![object], pos);
+                    self.wait_for_step(object, first, &rt::ASYNC_RESUME, pos)
+                } else {
+                    self.advance(object, false, pos)
+                };
                 let go_on = self.new_block();
                 self.branch(more, go_on, finished);
                 self.current = go_on;
@@ -2599,7 +2643,7 @@ impl<'a> Lowering<'a> {
             }
             Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) => self.bool(true),
             Type::Complex => self.runtime(&rt::COMPLEX_TRUTHY, vec![value]),
-            Type::Mixed(_) | Type::Json => {
+            Type::Mixed(_) | Type::Json | Type::Nested(_) => {
                 let line = self.int(self.line as i64);
                 self.runtime(&rt::MIXED_TRUTHY, vec![value, line])
             }
@@ -2640,7 +2684,16 @@ impl<'a> Lowering<'a> {
 
     /// Evaluates an expression. The result is owned by the caller.
     fn expr(&mut self, expr: &Expr) -> Reg {
-        self.within(expr, |s| s.expr_value(expr))
+        self.within(expr, |s| {
+            let value = s.expr_value(expr);
+            if let ExprKind::Comprehension { clauses, .. } | ExprKind::Fold { clauses, .. } = &expr.kind {
+                clauses.iter().for_each(|clause| s.end_pattern(&clause.pattern));
+            }
+            if s.frees_parts(expr) {
+                s.checkpoint();
+            }
+            value
+        })
     }
 
     /// Compiles something whose errors come from the line of an expression. After the
@@ -2845,7 +2898,7 @@ impl<'a> Lowering<'a> {
                 let omitted = lower.is_none() as i64 + 2 * upper.is_none() as i64;
                 let lower = self.int_or(lower, 0);
                 let upper = self.int_or(upper, i64::MAX);
-                let is_str = expr.ty == Type::Str;
+                let is_str = matches!(expr.ty, Type::Str | Type::Bytes);
                 let result = if let Some(step) = step {
                     let step = self.int_value(step);
                     let omitted = self.int(omitted);
@@ -2983,6 +3036,7 @@ impl<'a> Lowering<'a> {
             ExprKind::Function { function, captures } => {
                 let captures = self.captures(captures, &self.program.values[*function].captures);
                 let class = self.function_class(*function);
+                self.has_new = true;
                 let object = self.runtime(&rt::OBJECT_NEW, vec![class]);
                 for (slot, src) in captures.into_iter().enumerate() {
                     self.unhold(src);
@@ -3064,6 +3118,7 @@ impl<'a> Lowering<'a> {
             ExprKind::New { class, init, args, positional, captures, rest } => {
                 let values = self.exprs(args);
                 let class = self.int(*class as i64);
+                self.has_new = true;
                 let object = self.runtime(&rt::OBJECT_NEW, vec![class]);
                 self.hold((object, expr.ty));
                 for (field, value) in captures {
@@ -3208,7 +3263,7 @@ impl<'a> Lowering<'a> {
             }
             ExprKind::Print { args, sep, end } => {
                 // Everything is evaluated before anything is printed.
-                let hooks = calls_hooks(expr);
+                let hooks = calls_hooks(expr) || self.plan.checkpoints == Checkpoints::All;
                 let values: Vec<Operand> = (0..args.len())
                     .map(|i| {
                         let options = sep.iter().chain(end).map(|e| &**e);
@@ -3220,6 +3275,7 @@ impl<'a> Lowering<'a> {
                 let sep_value = sep.as_ref().map(|s| self.operand_unless(hooks, s, &later));
                 let end_value = end.as_ref().map(|e| self.operand_unless(hooks, e, &[]));
                 let (sep, end) = (sep_value.map(|s| s.value.0), end_value.map(|e| e.value.0));
+                self.checkpoint();
                 for (i, operand) in values.iter().enumerate() {
                     if i > 0 {
                         let sep = sep.unwrap_or_else(|| self.string(" "));
@@ -3329,7 +3385,7 @@ impl<'a> Lowering<'a> {
             self.print(inside);
             return self.enter(end);
         }
-        if let Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Bytes | Type::Big | Type::Complex | Type::Frozen(_) | Type::Mixed(_) | Type::Json = ty {
+        if let Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Bytes | Type::Big | Type::Complex | Type::Frozen(_) | Type::Mixed(_) | Type::Json | Type::Nested(_) = ty {
             let text = self.builtin(Builtin::Str, (value, ty), Pos::default());
             self.runtime_void(&rt::PRINT_STR, vec![text]);
             return self.release((text, Type::Str));
@@ -3405,12 +3461,12 @@ impl<'a> Lowering<'a> {
                 self.runtime_line(&rt::GENERATOR_NAME, vec![value.0, whole], pos)
             }
             (Builtin::GeneratorState, _) => self.runtime_line(&rt::GENERATOR_STATE, vec![value.0], pos),
-            (Builtin::Str, Type::Mixed(_) | Type::Json) => self.runtime(&rt::MIXED_TO_STR, vec![value.0]),
-            (Builtin::Repr, Type::Mixed(_) | Type::Json) => {
+            (Builtin::Str, Type::Mixed(_) | Type::Json | Type::Nested(_)) => self.runtime(&rt::MIXED_TO_STR, vec![value.0]),
+            (Builtin::Repr, Type::Mixed(_) | Type::Json | Type::Nested(_)) => {
                 let kind = self.int(kind(value.1));
                 self.runtime(&rt::VALUE_REPR, vec![value.0, kind])
             }
-            (Builtin::TypeName, Type::Mixed(_) | Type::Json) => self.runtime(&rt::MIXED_TYPE_NAME, vec![value.0]),
+            (Builtin::TypeName, Type::Mixed(_) | Type::Json | Type::Nested(_)) => self.runtime(&rt::MIXED_TYPE_NAME, vec![value.0]),
             (Builtin::TypeName, Type::Class(_)) => self.runtime(&rt::OBJECT_TYPE_NAME, vec![value.0]),
             (Builtin::TypeName, Type::Iterator(_)) => self.runtime(&rt::GENERATOR_TYPE_NAME, vec![value.0]),
             (Builtin::Len, Type::View(..)) => self.list_len(value.0),
@@ -3425,7 +3481,7 @@ impl<'a> Lowering<'a> {
             }
             (Builtin::Int, Type::Float) => self.runtime_line(&rt::FLOAT_TO_INT, vec![value.0], pos),
             (Builtin::Int, _) => self.to_int(value),
-            (Builtin::Big | Builtin::Narrow | Builtin::Clamp | Builtin::Index, _) => unreachable!("handled above"),
+            (Builtin::Big | Builtin::Narrow | Builtin::Clamp | Builtin::Index | Builtin::Repeat, _) => unreachable!("handled above"),
             (Builtin::Float, _) => self.to_float(value),
             (Builtin::Str | Builtin::Repr, Type::Bytes) => self.runtime(&rt::BYTES_REPR, vec![value.0]),
             (Builtin::Len, Type::Bytes | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Frozen(_) | Type::Tuple(_) | Type::Row(_)) => self.list_len(value.0),
@@ -3494,7 +3550,8 @@ impl<'a> Lowering<'a> {
             let (sequence, count) = if left.ty.is_heap() { (lhs, rhs) } else { (rhs, lhs) };
             let count = self.to_int(count.value);
             let function = if is_list { &rt::LIST_REPEAT } else { &rt::STR_REPEAT };
-            let result = self.runtime(function, vec![sequence.value.0, count]);
+            let line = self.int(pos.line as i64);
+            let result = self.runtime(function, vec![sequence.value.0, count, line]);
             self.done(sequence);
             return result;
         }
@@ -3615,7 +3672,7 @@ impl<'a> Lowering<'a> {
                 let (op, line) = (self.int(op as i64), self.int(self.line as i64));
                 self.runtime(&rt::OBJECT_COMPARE, vec![left.0, right.0, op, line])
             }
-            (Type::Class(_) | Type::Function(_), _) => {
+            (Type::Class(_) | Type::Function(_) | Type::Task(_) | Type::Iterator(_) | Type::Coroutine(_), _) => {
                 let same = self.same_object(left, right);
                 if op == CompareOp::Ne { self.not(same) } else { same }
             }

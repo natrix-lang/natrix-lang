@@ -1,0 +1,17 @@
+[(1, 3, 5), (2, 4, 6)]
+zip() argument 2 is shorter than argument 1
+[(1, 3)]
+zip() argument 2 is shorter than argument 1
+zip() argument 2 is longer than argument 1
+1 1
+2 2
+[(1, 2), ('a', 'b')] [(1, 2), ('a', 'b')]
+(1, 2) ('a', 'b')
+3 1 5 2
+'int' object is not iterable
+[(b'ab', 'utf-8'), (b'cd', 'ascii')]
+True False True False
+True
+1
+{9}
+ПРИВЕТ, МИР! ЁЁ ҐҐ ЇЇІІ ΑΒΓ Σ Σ ὈΔΥΣΣΕΎΣ привет, мир! ёё ґґ їїіі αβγ ς σ ὀδυσσεύς Привет, Мир! Ёё Ґґ Їїіі Αβγ Σ Σ Ὀδυσσεύς пРИВЕТ, мИР! Ёё Ґґ їЇіІ αβγ Σ σ ὀδυσσεύς привет, мир! ёё ґґ їїіі αβγ σ σ ὀδυσσεύσ Привет, мир! ёё ґґ їїіі αβγ ς σ ὀδυσσεύς

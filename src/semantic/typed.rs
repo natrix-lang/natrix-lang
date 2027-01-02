@@ -1,5 +1,7 @@
 //! The typed tree: names are resolved and every expression has a static type.
 
+use super::nested::{self, Nested};
+use super::Equality;
 use crate::copies;
 use crate::runtime::Native;
 use crate::error::Pos;
@@ -45,6 +47,8 @@ pub enum Type {
     /// values, each of which can also be None. It is like a [`Type::Mixed`] that
     /// contains itself, see [`Type::members`].
     Json,
+    /// The same for other values, which programs put into each other.
+    Nested(Nested),
     /// A generator, or what `iter`, `enumerate` and the like return.
     Iterator(&'static Steps),
     /// What calling an `async` function returns, with the type of its result.
@@ -67,6 +71,8 @@ pub struct Steps {
     pub sent: Type,
     /// What the generator returns, which is the value of `yield from`.
     pub result: Type,
+    /// Whether it is an asynchronous generator, which can wait before each item.
+    pub waits: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -229,6 +235,8 @@ pub const MAX_DEPTH: u32 = 8;
 thread_local! {
     /// Whether the program uses the module `json`.
     pub static USES_JSON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What else can be in JSON values, because a function such as `object_hook` makes it.
+    pub static JSON_EXTRAS: std::cell::Cell<&'static [Type]> = const { std::cell::Cell::new(&[]) };
 }
 
 /// Tuples with more lengths than this in one place have a [`Type::Row`].
@@ -242,7 +250,7 @@ impl Type {
     /// Whether values are pointers to reference-counted objects.
     pub fn is_heap(self) -> bool {
         matches!(self, Type::Big | Type::Complex | Type::Str | Type::Bytes | Type::List(_) | Type::Dict(..) | Type::Set(_) | Type::Frozen(_) | Type::Tuple(_) | Type::Row(_))
-            || matches!(self, Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Mixed(_) | Type::Json)
+            || matches!(self, Type::Iterator(_) | Type::Coroutine(_) | Type::Task(_) | Type::View(..) | Type::Mixed(_) | Type::Json | Type::Nested(_))
             || self.is_nullable()
             || matches!(self, Type::Optional(inner) if inner.is_heap())
     }
@@ -342,7 +350,24 @@ impl Type {
     }
 
     pub fn iterator(item: Type, sent: Type, result: Type) -> Type {
-        Type::Iterator(Box::leak(Box::new(Steps { item, sent, result })))
+        Type::Iterator(Box::leak(Box::new(Steps { item, sent, result, waits: false })))
+    }
+
+    /// The same as one that can wait, if `waits` is set.
+    fn waiting(self, waits: bool) -> Type {
+        match self {
+            Type::Iterator(steps) if waits => Type::Iterator(Box::leak(Box::new(Steps { waits, ..*steps }))),
+            ty => ty,
+        }
+    }
+
+    /// An asynchronous generator.
+    pub fn async_iterator(item: Type, sent: Type) -> Type {
+        Type::iterator(item, sent, Type::None).waiting(true)
+    }
+
+    pub fn is_async_iterator(self) -> bool {
+        matches!(self, Type::Iterator(steps) if steps.waits)
     }
 
     /// An iterator of which only the items matter.
@@ -394,7 +419,7 @@ impl Type {
                 Type::tuple(a.iter().zip(b).map(|(a, b)| join(*a, *b)).collect::<Option<_>>()?)
             }
             (Type::Iterator(a), Type::Iterator(b)) => {
-                Type::iterator(join(a.item, b.item)?, join(a.sent, b.sent)?, join(a.result, b.result)?)
+                Type::iterator(join(a.item, b.item)?, join(a.sent, b.sent)?, join(a.result, b.result)?).waiting(a.waits || b.waits)
             }
             (Type::Coroutine(a), Type::Coroutine(b)) => Type::coroutine(join(*a, *b)?),
             (Type::Task(a), Type::Task(b)) => Type::task(join(*a, *b)?),
@@ -433,6 +458,8 @@ impl Type {
             Type::Row(item) => item.is_hashable(),
             Type::Optional(inner) => inner.is_hashable(),
             Type::Class(class) => class.0.can_hash,
+            // The program finds out whether it is a list.
+            Type::Nested(nest) => nest.leaves().iter().all(|ty| ty.is_hashable()),
             _ => true,
         }
     }
@@ -465,7 +492,7 @@ impl Type {
         match self {
             Type::Class(class) => class.0.has_hooks,
             // It can be a list where a key is needed, or contain itself.
-            Type::Json => true,
+            Type::Json | Type::Nested(_) => true,
             Type::List(item) | Type::Set(item) | Type::Frozen(item) | Type::Row(item) => item.has_hooks(),
             Type::Dict(key, value) => key.has_hooks() || value.has_hooks(),
             Type::Tuple(items) | Type::Mixed(items) => items.iter().any(|item| item.has_hooks()),
@@ -498,6 +525,7 @@ impl Type {
             Type::Dict(key, value) => key.has_unknown() || value.has_unknown(),
             Type::Tuple(items) | Type::Mixed(items) => items.iter().any(|item| item.has_unknown()),
             Type::Optional(inner) => inner.has_unknown(),
+            Type::Nested(nest) => nest.keys().is_some_and(|keys| keys.has_unknown()),
             _ => self.parts().is_some_and(|parts| parts.iter().any(|(ty, optional)| !optional && ty.has_unknown())),
         }
     }
@@ -512,6 +540,9 @@ impl Type {
             Type::Dict(key, value) => Type::dict(item(*key), item(*value)),
             Type::Tuple(items) => Type::tuple(items.iter().map(|ty| item(*ty)).collect()),
             Type::Optional(inner) => inner.filled().or_none(),
+            Type::Nested(nest) if nest.keys() == Some(Type::Unknown) => nested::join(self, Type::dict(Type::Big, Type::None)).unwrap_or(self),
+            // Futures that never get a result
+            Type::Task(Type::Unknown) => Type::task(Type::None),
             _ => self,
         }
     }
@@ -550,7 +581,7 @@ impl Type {
             (Type::None, ty) | (ty, Type::None) => ty.or_none(),
             (Type::Optional(a), Type::Optional(b)) => a.merge(*b)?.or_none(),
             (Type::Optional(a), b) | (b, Type::Optional(a)) => a.merge(b)?.or_none(),
-            (Type::Mixed(_) | Type::Json, _) | (_, Type::Mixed(_) | Type::Json) => self.mix(other)?,
+            (Type::Mixed(_) | Type::Json | Type::Nested(_), _) | (_, Type::Mixed(_) | Type::Json | Type::Nested(_)) => self.mix(other)?,
             (a, b) => a.join_parts(b, Type::merge)?,
         };
         merged.limited()
@@ -585,7 +616,8 @@ impl Type {
             (Type::None, ty) | (ty, Type::None) => ty.or_none(),
             (Type::Optional(a), b) | (b, Type::Optional(a)) => a.mix(b.some())?.or_none(),
             (Type::Json, ty) | (ty, Type::Json) if ty.is_json() => Type::Json,
-            (Type::Json, _) | (_, Type::Json) => return None,
+            // The leaves are joined, and everything in containers looks the same already.
+            (Type::Json | Type::Nested(_), _) | (_, Type::Json | Type::Nested(_)) => return nested::join(self, other),
             (a, b) if a.is_like(b) && !matches!(a, Type::Mixed(_)) => match a.join_parts(b, Type::mix) {
                 Some(ty) => ty,
                 None => a.merge(b)?,
@@ -602,11 +634,6 @@ impl Type {
                 }
                 let has = |test: fn(&Type) -> bool| all.iter().any(test);
                 if has(|ty| matches!(ty, Type::Iterator(_))) && has(|ty| matches!(ty, Type::Coroutine(_))) {
-                    return None;
-                }
-                // Equal ones could not be found: the runtime takes them for
-                // different values.
-                if has(|ty| ty.is_named_tuple()) && has(|ty| ty.is_tuple()) {
                     return None;
                 }
                 // Where a tuple gets longer in a loop, there is no end to the
@@ -644,24 +671,35 @@ impl Type {
             Type::Mixed(all) => all.to_vec(),
             Type::Json => {
                 const VALUE: Type = Type::Optional(&Type::Json);
-                vec![Type::Big, Type::Bool, Type::Float, Type::Str, Type::List(&VALUE), Type::Dict(&Type::Str, &VALUE)]
+                let mut all = vec![Type::Big, Type::Bool, Type::Float, Type::Str, Type::List(&VALUE), Type::Dict(&Type::Str, &VALUE)];
+                let extras = JSON_EXTRAS.get();
+                if !extras.is_empty() {
+                    all.extend(extras);
+                    all.sort_by_key(|ty| ty.form());
+                }
+                all
             }
+            Type::Nested(nest) => nest.members().to_vec(),
             Type::None | Type::Unknown => Vec::new(),
             ty => vec![ty],
         }
     }
 
     pub fn is_mixed(self) -> bool {
-        matches!(self.some(), Type::Mixed(_) | Type::Json)
+        matches!(self.some(), Type::Mixed(_) | Type::Json | Type::Nested(_))
     }
 
     /// Fails if a type contains others without an end, as with a list in itself.
-    /// In programs that use JSON, it can be a [`Type::Json`].
+    /// The part that repeats becomes a [`Type::Nested`] then, or in programs that use JSON,
+    /// all of it a [`Type::Json`].
     fn limited(self) -> Option<Type> {
         if self.depth() <= MAX_DEPTH {
             return Some(self);
         }
-        (USES_JSON.get() && self.is_json()).then(|| Type::Json.or_none())
+        if USES_JSON.get() && self.is_json() {
+            return Some(Type::Json.or_none());
+        }
+        nested::folded(self)
     }
 
     /// The type with JSON values in containers of which nothing is known.
@@ -686,14 +724,39 @@ impl Type {
             Type::List(item) | Type::Optional(item) => item.is_json(),
             Type::Dict(key, value) => matches!(key, Type::Str | Type::Unknown) && value.is_json(),
             Type::Mixed(all) => all.iter().all(|ty| ty.is_json()),
-            _ => false,
+            _ => JSON_EXTRAS.get().iter().any(|extra| match (self, extra) {
+                (Type::Class(a), Type::Class(b)) => a.is_a(*b),
+                _ => self == *extra,
+            }),
         }
+    }
+
+    /// Lets JSON values have this type too. Returns whether that is new, or `None` if they
+    /// cannot.
+    pub fn add_to_json(self) -> Option<bool> {
+        let mut is_new = false;
+        for mut ty in self.members() {
+            if ty.is_json() {
+                continue;
+            }
+            if matches!(ty, Type::List(_) | Type::Dict(..) | Type::Iterator(_) | Type::Coroutine(_)) {
+                return None;
+            }
+            let mut all = JSON_EXTRAS.get().to_vec();
+            while let Some(at) = all.iter().position(|known| known.is_like(ty)) {
+                ty = all.remove(at).mix(ty)?;
+            }
+            all.push(ty);
+            is_new = JSON_EXTRAS.get() != all;
+            JSON_EXTRAS.set(all.leak());
+        }
+        Some(is_new)
     }
 
     /// Whether the type of a value itself, or that of something in it, is mixed.
     pub fn has_mixed(self) -> bool {
         match self {
-            Type::Mixed(_) | Type::Json => true,
+            Type::Mixed(_) | Type::Json | Type::Nested(_) => true,
             Type::List(item) | Type::Set(item) | Type::Frozen(item) | Type::Row(item) | Type::Optional(item) => item.has_mixed(),
             Type::Dict(key, value) => key.has_mixed() || value.has_mixed(),
             Type::Tuple(items) => items.iter().any(|item| item.has_mixed()),
@@ -723,7 +786,7 @@ impl Type {
             Type::Coroutine(_) => (13, 0),
             Type::Task(_) => (14, 0),
             Type::View(view, ..) => (15, view as usize),
-            Type::None | Type::Unknown | Type::Optional(_) | Type::Mixed(_) | Type::Json => (16, 0),
+            Type::None | Type::Unknown | Type::Optional(_) | Type::Mixed(_) | Type::Json | Type::Nested(_) => (16, 0),
         }
     }
 
@@ -745,8 +808,10 @@ impl Type {
                 let shape = |ty: &Type| if whole.is_mixed() || ty.is_like(whole) { ty.shaped(whole) } else { *ty };
                 Type::one_of(all.iter().map(shape).collect())
             }
-            (Type::Json, _) => Type::Json,
-            (ty, Type::Json) => Type::Json.members().into_iter().find(|other| ty.is_like(*other)).map_or(ty, |other| ty.shaped(other)),
+            (Type::Json | Type::Nested(_), whole @ Type::Nested(_)) => whole,
+            // If its lists hold more types than it knew, it has all of them.
+            (ty @ (Type::Json | Type::Nested(_)), whole) => nested::held(whole).filter(|held| *held != ty).and_then(|held| nested::join(ty, held)).unwrap_or(ty),
+            (ty, whole @ (Type::Json | Type::Nested(_))) => whole.members().into_iter().find(|other| ty.is_like(*other)).map_or(ty, |other| ty.shaped(other)),
             (ty, Type::Mixed(all)) => all.iter().find(|other| ty.is_like(**other)).map_or(ty, |other| ty.shaped(*other)),
             (Type::Tuple(a), Type::Tuple(b)) if a.len() == b.len() && whole.has_mixed() => {
                 let items = a.iter().zip(b).map(|(a, b)| if *a == Type::Unknown { *b } else { a.shaped(*b) });
@@ -897,7 +962,7 @@ impl fmt::Display for Type {
             }
             Type::Class(class) => class.0.name.trim_start_matches('@'),
             Type::Function(_) => "function",
-            Type::Iterator(steps) => return write!(f, "iterator[{}]", steps.item),
+            Type::Iterator(steps) => return write!(f, "{}iterator[{}]", if steps.waits { "async " } else { "" }, steps.item),
             Type::Coroutine(result) => return write!(f, "coroutine[{result}]"),
             Type::Task(result) => return write!(f, "Task[{result}]"),
             Type::View(view, key, value) => return write!(f, "dict_{}[{key}, {value}]", view.name()),
@@ -911,6 +976,7 @@ impl fmt::Display for Type {
             Type::None => "None",
             Type::Unknown => "unknown",
             Type::Json => "JSON value",
+            Type::Nested(nest) => return write!(f, "{nest}"),
         })
     }
 }
@@ -920,6 +986,8 @@ pub struct Program {
     /// `functions[0]` is the module's top-level code.
     pub functions: Vec<Function>,
     pub globals: Vec<Variable>,
+    /// The names of the variables of the main program in the order of their assignments.
+    pub order: Vec<String>,
     pub classes: Vec<ClassLayout>,
     /// The functions that are used as values.
     pub values: Vec<FunctionValue>,
@@ -940,6 +1008,9 @@ pub struct Program {
     pub origins: [Option<Vec<Type>>; 3],
 }
 
+/// Added to the class that a comparison method accepts, if the method can also get None.
+pub const TAKES_NONE: usize = 1 << 30;
+
 /// What the runtime must know about a class.
 #[derive(Debug)]
 pub struct ClassLayout {
@@ -947,6 +1018,8 @@ pub struct ClassLayout {
     /// The methods that the runtime calls: index in [`HOOKS`], function, and the
     /// class that a second operand must have.
     pub hooks: Vec<(usize, usize, usize)>,
+    /// What `__eq__` does with other values inside containers, if that is known.
+    pub equality: Option<Equality>,
 }
 
 /// What the runtime must know about a function that is used as a value.
@@ -971,6 +1044,8 @@ pub struct FieldInfo {
     pub checked: bool,
     /// Where objects keep the order in which they got their attributes, see [`ORDER`].
     pub order: Option<usize>,
+    /// Whether the attribute does not own its value, see `src/library/weakref.py`.
+    pub is_weak: bool,
 }
 
 /// A hidden attribute of classes whose objects are asked for their whole `__dict__`: text
@@ -985,7 +1060,7 @@ pub fn order_mark(field: usize) -> char {
 
 /// Methods that the runtime calls, with their results. All take the object,
 /// and the comparisons a second one. The runtime knows them by position.
-pub const HOOKS: [(&str, Type); 10] = [
+pub const HOOKS: [(&str, Type); 12] = [
     ("__repr__", Type::Str),
     ("__str__", Type::Str),
     ("__eq__", Type::Bool),
@@ -996,7 +1071,16 @@ pub const HOOKS: [(&str, Type); 10] = [
     ("__len__", Type::Int),
     ("__bool__", Type::Bool),
     ("__hash__", Type::Int),
+    ("__del__", Type::None),
+    // Of the classes in `weakref`, for when the object is gone.
+    ("_weakref_lost", Type::None),
 ];
+
+/// The attribute of weak references that does not own its value.
+pub const WEAK: &str = "_weakref_to";
+
+/// The position of the first hook that runs when an object is freed.
+pub const FREEING: usize = 10;
 
 /// One specialization of a source function for particular argument types.
 #[derive(Debug)]
@@ -1023,6 +1107,8 @@ pub enum FunctionKind {
     Generator,
     /// Calls return a coroutine.
     Async,
+    /// Calls return an iterator that can wait.
+    AsyncGenerator,
 }
 
 impl Function {
@@ -1030,7 +1116,7 @@ impl Function {
     /// function is a generator.
     pub fn result(&self) -> Type {
         match (self.kind, self.ret) {
-            (FunctionKind::Generator, Type::Iterator(steps)) => steps.result,
+            (FunctionKind::Generator | FunctionKind::AsyncGenerator, Type::Iterator(steps)) => steps.result,
             (FunctionKind::Async, Type::Coroutine(result)) => *result,
             _ => self.ret,
         }
@@ -1038,7 +1124,7 @@ impl Function {
 
     /// The type of what its `yield` can receive.
     pub fn sent(&self) -> Type {
-        if let (FunctionKind::Generator, Type::Iterator(steps)) = (self.kind, self.ret) { steps.sent } else { Type::None }
+        if let (FunctionKind::Generator | FunctionKind::AsyncGenerator, Type::Iterator(steps)) = (self.kind, self.ret) { steps.sent } else { Type::None }
     }
 }
 
@@ -1328,7 +1414,8 @@ pub enum ExprKind {
     /// The same value with another type that looks the same to compiled code: a
     /// dict and its views.
     Same(Box<Expr>),
-    Async { operation: AsyncOp, arg: Box<Expr> },
+    /// Some operations have two operands.
+    Async { operation: AsyncOp, arg: Box<Expr>, other: Option<Box<Expr>> },
     /// An operation that one runtime function carries out.
     Method { method: Method, object: Box<Expr>, args: Vec<Expr> },
     /// Calls a function of the runtime for a library module.
@@ -1356,19 +1443,31 @@ pub enum Fold {
     All,
 }
 
-/// The functions of `asyncio`, and methods of tasks.
+/// What `asyncio` consists of, as far as the types depend on the arguments. The library
+/// calls these as `__async_run` and so on. All else is in the table of natives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AsyncOp {
     /// Runs a coroutine, and everything that it starts.
     Run,
     /// Makes a task for a coroutine.
-    CreateTask,
-    /// Takes a float.
-    Sleep,
-    /// Takes a list of tasks.
+    Start,
+    /// Makes a task that does not run until something else tells it to, and that the
+    /// program does not see.
+    Hidden,
+    /// Makes a future. The operand does not matter.
+    Future,
+    /// Takes a list of tasks, and whether exceptions are results. The result is a list or
+    /// tuple.
     Gather,
-    Done,
+    /// Gives a future its result.
+    Finish,
+    /// The result of a task or future that is done.
     Result,
+    /// The next value of an asynchronous generator. Waits for it, like those below.
+    Next,
+    Send,
+    Throw,
+    Close,
 }
 
 /// Methods and builtins on containers, with their arguments in brackets.
@@ -1566,6 +1665,8 @@ pub enum Builtin {
     Clamp,
     /// The same, with the error for an index.
     Index,
+    /// The same, with the error for repeating a sequence.
+    Repeat,
     Float,
     Str,
     Repr,

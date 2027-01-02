@@ -108,10 +108,11 @@ impl<'a> Lowering<'a> {
                 reg
             }
             (Builtin::Big, _) => self.to_big(value),
-            (Builtin::Int | Builtin::Narrow | Builtin::Clamp | Builtin::Index, Type::Big) => {
+            (Builtin::Int | Builtin::Narrow | Builtin::Clamp | Builtin::Index | Builtin::Repeat, Type::Big) => {
                 let rule = self.int(match builtin {
                     Builtin::Clamp => 1,
                     Builtin::Index => 2,
+                    Builtin::Repeat => 3,
                     _ => 0,
                 });
                 self.runtime_line(&rt::BIG_TO_INT, vec![reg, rule], pos)

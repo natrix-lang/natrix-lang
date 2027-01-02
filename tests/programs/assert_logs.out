@@ -1,0 +1,4 @@
+['INFO:app:first 1', 'ERROR:app.sub:second'] ['INFO', 'ERROR'] first 1
+no logs of level INFO or higher triggered on root
+Unexpected logs found: ['WARNING:root:oops']
+2 True

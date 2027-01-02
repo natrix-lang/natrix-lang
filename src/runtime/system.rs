@@ -221,8 +221,23 @@ mod system {
         Box::leak(vec![0u64; size.div_ceil(8)].into_boxed_slice()).as_mut_ptr()
     }
 
-    #[derive(Clone, Copy, PartialEq, PartialOrd)]
+    #[derive(Clone, Copy, PartialEq)]
     pub struct Instant(f64);
+
+    // Times are always numbers.
+    impl Eq for Instant {}
+
+    impl PartialOrd for Instant {
+        fn partial_cmp(&self, other: &Instant) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    impl Ord for Instant {
+        fn cmp(&self, other: &Instant) -> std::cmp::Ordering {
+            self.0.total_cmp(&other.0)
+        }
+    }
 
     impl Instant {
         pub fn now() -> Instant {

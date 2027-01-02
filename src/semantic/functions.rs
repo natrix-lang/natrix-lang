@@ -38,6 +38,12 @@ pub(super) struct Callable {
 
 /// How often specializations of one function are nested through the functions
 /// passed to them before they are made to share one.
+/// The library has a function `_task_...` for each of them.
+const TASK_METHODS: &[&str] = &[
+    "add_done_callback", "cancel", "cancelled", "cancelling", "done", "exception", "get_name", "result", "set_exception", "set_name",
+    "set_result", "uncancel",
+];
+
 const MAX_NESTING: usize = 4;
 const MAX_INSTANCES: usize = 20_000;
 
@@ -465,6 +471,7 @@ impl<'a> Analyzer<'a> {
             Type::Set(_) => SET_METHODS,
             Type::Frozen(_) => FROZENSET_METHODS,
             Type::Str => STR_METHODS,
+            Type::Task(_) => TASK_METHODS,
             _ => return err(pos, format!("{} has no attribute '{name}'", object.ty)),
         };
         let description = match object.ty {
@@ -476,6 +483,7 @@ impl<'a> Analyzer<'a> {
             Type::Dict(..) => format!("built-in method {name} of dict object at"),
             Type::Set(_) => format!("built-in method {name} of set object at"),
             Type::Frozen(_) => format!("built-in method {name} of frozenset object at"),
+            Type::Task(_) => format!("built-in method {name} of _asyncio.Task object at"),
             _ => format!("built-in method {name} of str object at"),
         };
         let key = CallableKey::Bound { name: name.into(), instance: cx.instance, pos };
@@ -523,9 +531,12 @@ impl<'a> Analyzer<'a> {
             params.push("argument *".into());
             args.push(new(ast::ExprKind::Starred(Box::new(variable("argument *")))));
         }
-        if let CallableKey::Class(name) = key {
+        let mut holder = None;
+        if let CallableKey::Class(name) | CallableKey::Method { class: name, .. } | CallableKey::Variable { class: name, .. } = key {
             // The function value has what the class captures.
-            params.extend(self.local_classes.get(name).into_iter().flat_map(|class| &class.captures).map(Capture::hidden));
+            let captures = self.local_classes.get(name).map_or(&[][..], |class| &class.captures);
+            params.extend(captures.iter().map(Capture::hidden));
+            holder = captures.iter().find(|capture| class_variables::is_holder(&capture.name)).map(Capture::hidden);
         }
         let call = match key {
             CallableKey::Bound { .. } => {
@@ -534,14 +545,19 @@ impl<'a> Analyzer<'a> {
                 if name == "__getitem__" && args.len() == 1 {
                     ast::ExprKind::Index { base: object, index: Box::new(args.remove(0)) }
                 } else {
-                    ast::ExprKind::MethodCall { object, method: name.clone(), args, keywords }
+                    // `__getattribute__` was asked when the value was made.
+                    let reads = self.classes.iter().any(|data| self.asks_reading(data.info, name));
+                    let method = if reads { format!("{}{name}", super::special::RAW_GET) } else { name.clone() };
+                    ast::ExprKind::MethodCall { object, method, args, keywords }
                 }
             }
             CallableKey::Method { class, .. } => {
                 ast::ExprKind::MethodCall { object: Box::new(variable(class)), method: name.clone(), args, keywords }
             }
             CallableKey::Variable { class, .. } => {
-                ast::ExprKind::Attribute { object: Box::new(variable(class)), name: name.clone() }
+                let is_moved = self.classes.iter().find(|data| data.lookup == *class).is_some_and(|data| self.is_property(data.info, name));
+                let object = holder.filter(|_| is_moved).unwrap_or_else(|| class.clone());
+                ast::ExprKind::Attribute { object: Box::new(variable(&object)), name: name.clone() }
             }
             _ => ast::ExprKind::Call { function: name.clone(), args, keywords },
         };
@@ -616,6 +632,15 @@ impl<'a> Analyzer<'a> {
         if value.is_none() && !is_known && !self.has_own_attribute(function.ty, name) {
             if !self.strict && self.assigned_attributes.contains(name) {
                 return Ok(unknown(pos));
+            }
+            // A program can still ask, if it handles the answer.
+            let handles = |classes: &Option<Vec<ast::Expr>>| classes.as_ref().map_or(true, |classes| classes.iter().any(|class| {
+                let is_it = |class: &ast::Expr| matches!(&class.kind, ast::ExprKind::Name(name) if name == "AttributeError" || name == "Exception");
+                is_it(class) || class.children().into_iter().any(is_it)
+            }));
+            if exceptions::any_statement(&self.module.body, &|stmt| matches!(&stmt.kind, ast::StmtKind::Try { handlers, .. } if handlers.iter().any(|handler| handles(&handler.classes)))) {
+                let message = format!("AttributeError: 'function' object has no attribute '{name}'");
+                return Ok(Expr { kind: ExprKind::Fail(message), ty: Type::Unknown, pos });
             }
             return err(pos, format!("function has no attribute '{name}', and nothing assigns it"));
         }
@@ -978,7 +1003,7 @@ impl<'a> Analyzer<'a> {
                     if let CallableKey::Bound { .. } = key {
                         types.push(self.callables[info.id].object);
                     }
-                    if let CallableKey::Class(name) = &key {
+                    if let CallableKey::Class(name) | CallableKey::Method { class: name, .. } | CallableKey::Variable { class: name, .. } = &key {
                         types.extend(self.captured_types(name));
                     }
                     let Some(function) = self.specialize(&wrapper, types, pos)? else { continue };

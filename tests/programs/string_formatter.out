@@ -1,0 +1,6 @@
+1.5 TEXT    42 <missing>
+a    'b' {}
+2    3
+[('x', 'a', '>3', 'r'), ('y', '', '', None), ('z{', None, None, None)]
+cannot switch from manual field specification to automatic field numbering
+KeyError 'x'

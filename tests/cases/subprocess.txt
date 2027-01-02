@@ -43,3 +43,15 @@ print(open("o.txt").read())
 subprocess.run(["python", "-c", "print('no')"], stdout=subprocess.DEVNULL)
 print("before", flush=True); subprocess.run(["python", "-c", "print('inherit')"]); print("after", flush=True)
 os.system("echo sys"); print(os.popen("echo pop").read())
+### encodings
+import subprocess
+py = ["python", "-c"]
+code = "import sys; sys.stdout.buffer.write('caf\\u00e9\\n'.encode('latin-1'))"
+print(ascii(subprocess.run(py + [code], capture_output=True, encoding="latin-1").stdout))
+print(ascii(subprocess.check_output(py + [code], encoding="utf-8", errors="replace")))
+echo = "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+print(ascii(subprocess.run(py + [echo], input="\u00e9\u20ac", stdout=subprocess.PIPE, encoding="cp1252").stdout))
+with subprocess.Popen(py + [code], stdout=subprocess.PIPE, encoding="latin-1") as p:
+    for line in p.stdout: print(ascii(line), p.stdout.encoding)
+code = "import sys; sys.stdout.buffer.write('hi'.encode('utf-16'))"
+print(ascii(subprocess.run(py + [code], capture_output=True, encoding="utf-16").stdout))

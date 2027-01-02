@@ -91,3 +91,8 @@ def fields(class_or_instance):
 
 def replace(obj):
     raise TypeError("replace() should be called on dataclass instances")
+
+
+def make_dataclass(*args, **options):
+    # The compiler replaces calls of it by classes, see `src/named_tuples.rs`.
+    raise TypeError("make_dataclass() needs the fields at compile time")

@@ -5,6 +5,8 @@
 //! such a statement by the definition of an ordinary class, whose method
 //! [`TUPLE`] returns the fields as a tuple. By this method, the type checker
 //! knows that it can use an object as a tuple.
+//!
+//! `Point = make_dataclass("Point", ...)` becomes an ordinary dataclass.
 
 use crate::error::{err, Pos, Result};
 use crate::lexer;
@@ -37,6 +39,8 @@ struct Field {
 #[derive(Default)]
 struct Names {
     functions: HashSet<String>,
+    /// `make_dataclass`
+    makers: HashSet<String>,
     classes: HashSet<String>,
 }
 
@@ -50,6 +54,7 @@ impl Names {
                         let module = item.alias.as_ref().unwrap_or(&item.name);
                         match item.name.as_str() {
                             "collections" => names.functions.insert(format!("{module}.namedtuple")),
+                            "dataclasses" => names.makers.insert(format!("{module}.make_dataclass")),
                             "typing" => names.classes.insert(format!("{module}.NamedTuple")),
                             _ => false,
                         };
@@ -60,6 +65,7 @@ impl Names {
                         let name = item.alias.as_ref().unwrap_or(&item.name).clone();
                         match (module.as_str(), item.name.as_str()) {
                             ("collections", "namedtuple") => names.functions.insert(name),
+                            ("dataclasses", "make_dataclass") => names.makers.insert(name),
                             ("collections", "*") => names.functions.insert("namedtuple".into()),
                             ("typing", "NamedTuple") => names.classes.insert(name),
                             ("typing", "*") => names.classes.insert("NamedTuple".into()),
@@ -73,20 +79,23 @@ impl Names {
         names
     }
 
-    /// The arguments if this is a call of `namedtuple`.
+    /// The arguments if this is a call of one of these functions.
     #[allow(clippy::type_complexity)]
-    fn call<'e>(&self, expr: &'e Expr) -> Option<(&'e [Expr], &'e [(String, Expr)])> {
+    fn call<'e>(&self, functions: &HashSet<String>, expr: &'e Expr) -> Option<(&'e [Expr], &'e [(String, Expr)])> {
         let (name, args, keywords) = match &expr.kind {
             ExprKind::Call { function, args, keywords } => (function.clone(), args, keywords),
             ExprKind::MethodCall { object, method, args, keywords } => (format!("{}.{method}", object.dotted()?), args, keywords),
             _ => return None,
         };
-        self.functions.contains(&name).then_some((args, keywords))
+        functions.contains(&name).then_some((args, keywords))
     }
 }
 
 /// Reports a use of `namedtuple` that [`expand`] did not replace.
 pub fn check(name: &str, pos: Pos) -> Result<()> {
+    if name == "make_dataclass¦dataclasses" && !pos.in_library() {
+        return err(pos, "make_dataclass() only works as in 'Name = make_dataclass(\"Name\", [\"field\", (\"field\", int)])' at the top level");
+    }
     if name != "namedtuple¦collections" || pos.in_library() {
         return Ok(());
     }
@@ -102,7 +111,9 @@ pub fn expand(body: &mut Vec<Stmt>) -> Result<()> {
         let mut before = None;
         match &mut body[index].kind {
             StmtKind::Assign { name, value, .. } => {
-                if let Some((args, keywords)) = names.call(value) {
+                if let Some((args, keywords)) = names.call(&names.makers, value) {
+                    body[index].kind = StmtKind::ClassDef(data_class(name.clone(), args, keywords, value.pos)?);
+                } else if let Some((args, keywords)) = names.call(&names.functions, value) {
                     let (title, fields) = fields_of_call(args, keywords, value.pos)?;
                     body[index].kind = StmtKind::ClassDef(class(name.clone(), Some(title), fields, pos)?);
                 }
@@ -110,7 +121,7 @@ pub fn expand(body: &mut Vec<Stmt>) -> Result<()> {
             StmtKind::ClassDef(def) => {
                 let hidden = format!("{}{BASE_MARK}", def.name);
                 if let Some(call) = def.made_base.take() {
-                    let Some((args, keywords)) = names.call(&call) else {
+                    let Some((args, keywords)) = names.call(&names.functions, &call) else {
                         return err(call.pos, "expected the name of a base class, or a call of namedtuple()");
                     };
                     let (_, fields) = fields_of_call(args, keywords, call.pos)?;
@@ -199,6 +210,92 @@ fn fields_of_call(args: &[Expr], keywords: &[(String, Expr)], pos: Pos) -> Resul
     let field = |(i, name)| Field { name, annotation: None, default: if i < first { None } else { defaults.next() } };
     Ok((title.clone(), found.into_iter().enumerate().map(field).collect()))
 }
+
+/// The class for a call of `make_dataclass`.
+fn data_class(name: String, args: &[Expr], keywords: &[(String, Expr)], pos: Pos) -> Result<ClassDef> {
+    let named = |name: &str| keywords.iter().find(|(keyword, _)| keyword == name).map(|(_, value)| value);
+    let (Some(title), Some(fields), true) = (args.first().or(named("cls_name")), args.get(1).or(named("fields")), args.len() <= 2) else {
+        return err(pos, "make_dataclass() takes the name of the class and its fields");
+    };
+    match &title.kind {
+        ExprKind::Str(title) if *title == name => {}
+        ExprKind::Str(_) => return err(title.pos, "the class and the variable must have the same name here"),
+        _ => return err(title.pos, "the name of a dataclass must be written as a string"),
+    }
+    let written = "the fields must be written as a list of names and tuples, because they must be known at compile time";
+    let (ExprKind::List(fields) | ExprKind::Tuple(fields)) = &fields.kind else { return err(fields.pos, written) };
+    let any = || Annotation { name: "object".into(), args: Vec::new() };
+    let mut body = Vec::new();
+    for field in fields {
+        let (field_name, annotation, default) = match &field.kind {
+            ExprKind::Str(field_name) => (field_name, any(), None),
+            ExprKind::Tuple(parts) | ExprKind::List(parts) => match &parts[..] {
+                [Expr { kind: ExprKind::Str(field_name), .. }, ty] => (field_name, annotation_of(ty), None),
+                [Expr { kind: ExprKind::Str(field_name), .. }, ty, default] => (field_name, annotation_of(ty), Some(default.clone())),
+                _ => return err(field.pos, written),
+            },
+            _ => return err(field.pos, written),
+        };
+        let name = field_name.clone();
+        let kind = match default {
+            Some(value) => StmtKind::Assign { name, annotation: Some(annotation), value },
+            None => StmtKind::Declare { name, annotation },
+        };
+        body.push(Stmt { kind, pos: field.pos });
+    }
+    let mut bases = Vec::new();
+    let mut options = Vec::new();
+    for (option, value) in keywords {
+        match (option.as_str(), &value.kind) {
+            ("cls_name" | "fields" | "module", _) | ("namespace", ExprKind::None) => {}
+            ("bases", ExprKind::Tuple(all)) => {
+                for base in all {
+                    let Some(base_name) = base.dotted() else { return err(base.pos, "expected the name of a base class") };
+                    bases.push((base_name, base.pos));
+                }
+            }
+            ("namespace", ExprKind::Dict(items)) => {
+                for (key, value) in items {
+                    let ExprKind::Str(key) = &key.kind else { return err(key.pos, "the names must be written as strings") };
+                    let kind = match &value.kind {
+                        ExprKind::Lambda(def) => {
+                            let mut def = def.clone();
+                            def.name.clone_from(key);
+                            StmtKind::FunctionDef(*def)
+                        }
+                        _ => StmtKind::Assign { name: key.clone(), annotation: None, value: value.clone() },
+                    };
+                    body.push(Stmt { kind, pos: value.pos });
+                }
+            }
+            ("bases" | "namespace", _) => return err(value.pos, format!("'{option}' must be written out here")),
+            _ => options.push((option.clone(), value.clone())),
+        }
+    }
+    if body.is_empty() {
+        body.push(Stmt { kind: StmtKind::Pass, pos });
+    }
+    let decorator = Expr { kind: ExprKind::Call { function: DATACLASS.into(), args: Vec::new(), keywords: options }, pos };
+    Ok(ClassDef { name, bases, made_base: None, options: Vec::new(), has_more: false, body, decorators: vec![decorator] })
+}
+
+/// The annotation that is written as an expression. Others say nothing.
+fn annotation_of(expr: &Expr) -> Annotation {
+    let (name, args) = match &expr.kind {
+        ExprKind::None => ("None".into(), Vec::new()),
+        ExprKind::Str(name) if name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.') => (name.clone(), Vec::new()),
+        ExprKind::Index { base, index } => {
+            let args = if let ExprKind::Tuple(all) = &index.kind { all.iter().map(annotation_of).collect() } else { vec![annotation_of(index)] };
+            (base.dotted().unwrap_or_default(), args)
+        }
+        ExprKind::Binary { op: BinaryOp::BitOr, left, right } => return Annotation::union(vec![annotation_of(left), annotation_of(right)]),
+        _ => (expr.dotted().unwrap_or_default(), Vec::new()),
+    };
+    Annotation { name, args }
+}
+
+/// The full name of the decorator.
+pub const DATACLASS: &str = "dataclass¦dataclasses";
 
 /// Takes the fields out of the body of a class.
 fn fields_of_class(body: &mut Vec<Stmt>, pos: Pos) -> Result<Vec<Field>> {

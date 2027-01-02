@@ -11,6 +11,16 @@ struct JsonReader<'t> {
     /// Keys that were read before, at a place that their hash says. Records with the
     /// same keys then share them, which saves memory.
     keys: [(u64, *mut PyStr); 64],
+    /// Whether texts can have line ends and the like.
+    loose: bool,
+    /// Which numbers are texts, for functions of the program that make values of them:
+    /// 1 stands for integers, 2 for floats and 4 for constants such as NaN. They then have
+    /// a zero character and an `i`, `f` or `c` before them. So that they are not mixed up,
+    /// texts that start with a zero character have another one and an `s` before them.
+    marked: i64,
+    /// Whether an object is a dict with the key "", whose value is a list with a key, its
+    /// value, the next key and so on.
+    pairs: bool,
 }
 
 impl Drop for JsonReader<'_> {
@@ -55,17 +65,28 @@ impl JsonReader<'_> {
         let (kind, value) = match self.peek() {
             b'"' => {
                 self.at += 1;
-                (KIND_STR, self.string()? as u64)
+                let value = self.string()?;
+                if self.marked != 0 && text(value).starts_with('\0') {
+                    let marked = new_str(&format!("\0s{}", text(value)));
+                    py_release(value as *mut PyStr);
+                    (KIND_STR, marked as u64)
+                } else {
+                    (KIND_STR, value as u64)
+                }
             }
             b'{' | b'[' if self.depth == JSON_MAX_DEPTH => {
                 return Err((JSON_TOO_DEEP, start));
             }
+            b'{' if self.pairs => (KIND_DICT, self.nested(Self::all_pairs, line)?),
             b'{' => (KIND_DICT, self.nested(Self::dict, line)?),
             b'[' => (KIND_LIST, self.nested(Self::list, line)?),
             b'n' if self.word("null") => return Ok(0),
             b't' if self.word("true") => (KIND_BOOL, 1),
             b'f' if self.word("false") => (KIND_BOOL, 0),
-            b'N' if self.word("NaN") => (KIND_FLOAT, f64::NAN.to_bits()),
+            b'N' if self.marked & 4 != 0 && self.word("NaN") => (KIND_STR, new_str("\0cNaN") as u64),
+            b'I' if self.marked & 4 != 0 && self.word("Infinity") => (KIND_STR, new_str("\0cInfinity") as u64),
+            b'-' if self.marked & 4 != 0 && self.word("-Infinity") => (KIND_STR, new_str("\0c-Infinity") as u64),
+            b'N' if self.word("NaN") => (KIND_FLOAT, JSON_NAN),
             b'I' if self.word("Infinity") => (KIND_FLOAT, f64::INFINITY.to_bits()),
             b'-' if self.word("-Infinity") => (KIND_FLOAT, f64::NEG_INFINITY.to_bits()),
             b'-' | b'0'..=b'9' => self.number(line)?,
@@ -162,6 +183,54 @@ impl JsonReader<'_> {
         }
     }
 
+    unsafe fn all_pairs(&mut self, line: i64) -> Result<u64, JsonError> {
+        let list = new_list(KIND_MIXED, Vec::new());
+        if let Err(error) = self.pairs_into(list, line) {
+            py_list_release(list);
+            return Err(error);
+        }
+        let (dict, key) = (py_dict_new(KIND_STR | KIND_MIXED << 8, 0), new_str("") as u64);
+        (*dict).insert(hash_key(KIND_STR, key), key, py_mixed_new(KIND_LIST, list as u64) as u64);
+        Ok(dict as u64)
+    }
+
+    unsafe fn pairs_into(&mut self, list: *mut PyList, line: i64) -> Result<(), JsonError> {
+        if self.peek() == b'}' {
+            self.at += 1;
+            return Ok(());
+        }
+        loop {
+            if self.peek() != b'"' {
+                return Err(("Expecting property name enclosed in double quotes", self.at));
+            }
+            self.at += 1;
+            let (_, key) = self.key()?;
+            py_list_append(list, py_mixed_new(KIND_STR, key) as u64);
+            py_list_append(list, self.member(line)?);
+            if self.goes_on()? {
+                continue;
+            }
+            return Ok(());
+        }
+    }
+
+    /// Whether there is a comma after a member, and not the end of the object.
+    fn goes_on(&mut self) -> Result<bool, JsonError> {
+        self.skip_space();
+        match self.peek() {
+            b'}' => {
+                self.at += 1;
+                return Ok(false);
+            }
+            b',' => {}
+            _ => return Err(("Expecting ',' delimiter", self.at)),
+        }
+        let comma = self.at;
+        self.at += 1;
+        self.skip_space();
+        if self.peek() == b'}' { Err(("Illegal trailing comma before end of object", comma)) } else { Ok(true) }
+    }
+
     /// What follows a key.
     unsafe fn member(&mut self, line: i64) -> Result<u64, JsonError> {
         self.skip_space();
@@ -199,6 +268,9 @@ impl JsonReader<'_> {
         }
         self.at = end;
         let text = &self.text[start..end];
+        if self.marked & if end > whole { 2 } else { 1 } != 0 {
+            return Ok((KIND_STR, new_str(&format!("\0{}{text}", if end > whole { 'f' } else { 'i' })) as u64));
+        }
         if end > whole {
             return Ok((KIND_FLOAT, text.parse::<f64>().expect("checked").to_bits()));
         }
@@ -257,6 +329,12 @@ impl JsonReader<'_> {
                     return Ok(new_str(&out));
                 }
                 Some(b'\\') => out.push_str(plain),
+                Some(control) if self.loose => {
+                    out.push_str(plain);
+                    out.push(*control as char);
+                    self.at += 1;
+                    continue;
+                }
                 Some(_) => return Err(("Invalid control character at", self.at)),
             }
             let Some(escape) = bytes.get(self.at + 1) else { return unterminated };
@@ -303,7 +381,36 @@ impl JsonReader<'_> {
 /// below say what is wrong.
 #[no_mangle]
 pub unsafe extern "C" fn py_json_read(source: *const PyStr, line: i64) -> *mut PyMixed {
-    let mut reader = JsonReader { text: text(source), at: 0, depth: 0, keys: [(0, std::ptr::null_mut()); 64] };
+    json_read(source, false, 0, false, line)
+}
+
+/// None, which the compiler takes for any JSON value.
+#[no_mangle]
+pub extern "C" fn py_json_null(_line: i64) -> *mut PyMixed {
+    std::ptr::null_mut()
+}
+
+/// The dict in a value that the reader made.
+#[no_mangle]
+pub unsafe extern "C" fn py_json_members(value: *const PyMixed, _line: i64) -> *mut PyDict {
+    assert!(!value.is_null() && (*value).kind as i64 == KIND_DICT);
+    let dict = (*value).value as *mut PyDict;
+    (*dict).refs += 1;
+    dict
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_json_read_loosely(source: *const PyStr, line: i64) -> *mut PyMixed {
+    json_read(source, true, 0, false, line)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_json_read_marked(source: *const PyStr, loose: u8, marked: i64, pairs: u8, line: i64) -> *mut PyMixed {
+    json_read(source, loose != 0, marked, pairs != 0, line)
+}
+
+unsafe fn json_read(source: *const PyStr, loose: bool, marked: i64, pairs: bool, line: i64) -> *mut PyMixed {
+    let mut reader = JsonReader { text: text(source), at: 0, depth: 0, keys: [(0, std::ptr::null_mut()); 64], loose, marked, pairs };
     *JSON_PROBLEM.0.get() = ("", -1);
     reader.skip_space();
     let result = reader.value(line).and_then(|value| {

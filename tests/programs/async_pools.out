@@ -1,0 +1,19 @@
+{0: 'w0', 1: 'w2', 2: 'w4', 3: 'w6', 4: 'w8'}
+tick 0
+tick 1
+3
+retry 0
+retry 1
+3
+6
+6
+x x!
+y y!
+2 a
+False
+True
+0
+1 two [3.0]
+6
+[None, 7]
+[]

@@ -62,6 +62,16 @@ pub struct Function {
     /// Whether it calls nothing but runtime functions, which have some stack of
     /// their own.
     pub is_leaf: bool,
+    /// For the body of a generator until `generators::split`: what it owns at each
+    /// `yield`, by the block that ends with it, with the kind that the runtime uses.
+    pub owned: Vec<(BlockId, Vec<(Owner, i64)>)>,
+}
+
+/// Where something is that a function owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    Reg(Reg),
+    Local(LocalId),
 }
 
 pub struct Block {

@@ -1,0 +1,6 @@
+TimeoutError CancelledError
+ValueError('failed')
+cancelled True
+True False
+object NoneType can't be used in 'await' expression
+['cancelled', 'empty', 'ended cancelled', 'failed', 'kept', 'late', 'result']

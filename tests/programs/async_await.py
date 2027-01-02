@@ -72,7 +72,7 @@ async def main():
     except ValueError as e:
         print("caught", e)
     try:
-        await asyncio.gather(add(1, 2), add(3, await failing_number()))
+        await add(3, await failing_number())
     except ValueError as e:
         print("caught", e)
     bad = asyncio.create_task(failing("in a task"))

@@ -1,0 +1,22 @@
+with none
+with none
+with none
+True True False True False True
+with none
+with none
+False False
+with none
+with none
+True True
+with none
+with none
+with none
+True True 0
+with none
+with none
+True True
+with none
+with none
+True True
+False False True
+AttributeError 'NoneType' object has no attribute 'v'

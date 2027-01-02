@@ -14,7 +14,7 @@ _spare: list[float] = []
 def _hashed(data):
     # The data as a big number, with its SHA-512 at the end
     whole = len(data) - len(data) % 128
-    state = __hash_add(5, b"", data[:whole]) if whole else b""
+    state = __hash_add(5, b"", data, whole) if whole else b""
     return int.from_bytes(data + __hash_end(5, state, data[whole:], len(data)), "big")
 
 

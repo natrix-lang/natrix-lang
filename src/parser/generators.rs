@@ -30,7 +30,7 @@ impl Parser<'_> {
         self.advance();
         if self.eat(&TokenKind::From) {
             let value = Box::new(self.expression()?);
-            return Ok(Expr { kind: ExprKind::YieldFrom(value), pos });
+            return Ok(Expr { kind: if self.in_await { ExprKind::Await(value) } else { ExprKind::YieldFrom(value) }, pos });
         }
         use TokenKind::*;
         let ends = matches!(self.kind(), Newline | Semicolon | RightParen | Equal | FStringExprEnd | FStringConversion(_) | FStringSpec);
@@ -79,8 +79,11 @@ impl Parser<'_> {
             let conditions = clauses.iter().flat_map(|clause| &clause.conditions);
             rest.chain(conditions).chain([&element]).find(|expr| expr.has(test)).map(|expr| expr.pos)
         };
-        if let Some(pos) = inside(ExprKind::is_await) {
-            return err(pos, "'await' in a generator expression is not supported yet; use a list: [... for ...]");
+        // The first iterable is evaluated outside.
+        let first = clauses.first().filter(|clause| matches!(clause.iterable.kind, ExprKind::Async(_)));
+        let waits = inside(ExprKind::is_await).or(first.map(|clause| clause.iterable.pos));
+        if let (Some(pos), true) = (waits, consumer) {
+            return err(pos, "this is an asynchronous generator, which only 'async for' can go through; use a list: [... for ...]");
         }
         if consumer {
             return Ok(Expr { kind: ExprKind::Generator { element: Box::new(element), clauses }, pos });
@@ -89,7 +92,7 @@ impl Parser<'_> {
             return err(pos, "':=' in a generator expression is not supported here; use a list: [... for ...]");
         }
         let args = outside(&mut clauses[0].iterable, &|name| self.is_untouched(name));
-        Ok(call_generator("<genexpr>", element, clauses, args, pos))
+        Ok(call_generator("<genexpr>", element, clauses, args, waits.is_some(), pos))
     }
 }
 
@@ -99,6 +102,7 @@ pub fn outside(iterable: &mut Expr, is_builtin: &dyn Fn(&str) -> bool) -> Vec<Ex
     fn walk(iterable: &mut Expr, is_builtin: &dyn Fn(&str) -> bool, args: &mut Vec<Expr>) {
         match &mut iterable.kind {
             ExprKind::Integer(_) | ExprKind::BigInteger(_) | ExprKind::Str(_) | ExprKind::Bytes(_) | ExprKind::None => {}
+            ExprKind::Async(inner) => walk(inner, &|_| false, args),
             ExprKind::Call { function, args: inner, keywords }
                 if ADAPTERS.contains(&function.as_str())
                     && is_builtin(function)
@@ -124,8 +128,8 @@ fn argument(index: usize) -> String {
     format!(".{index}")
 }
 
-/// Makes the function for a generator expression, and calls it.
-pub fn call_generator(name: &str, element: Expr, clauses: Vec<Clause>, args: Vec<Expr>, pos: Pos) -> Expr {
+/// Makes the function for a generator expression, which can be asynchronous, and calls it.
+pub fn call_generator(name: &str, element: Expr, clauses: Vec<Clause>, args: Vec<Expr>, is_async: bool, pos: Pos) -> Expr {
     let mut body = Stmt { kind: StmtKind::Expr(Expr { pos: element.pos, kind: ExprKind::Yield(Some(Box::new(element))) }), pos };
     for clause in clauses.into_iter().rev() {
         for condition in clause.conditions.into_iter().rev() {
@@ -139,7 +143,7 @@ pub fn call_generator(name: &str, element: Expr, clauses: Vec<Clause>, args: Vec
         name: name.into(),
         params: (0..args.len()).map(param).collect(),
         body: vec![body],
-        is_async: false,
+        is_async,
         decorators: Vec::new(),
     };
     let callee = Box::new(Expr { kind: ExprKind::Lambda(Box::new(def)), pos });

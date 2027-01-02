@@ -31,9 +31,14 @@ TURNS = {"features": 11}  # The benchmarks are far from close, and take longer.
 FEW_TURNS = 3
 # RustPython takes long. Only where it is close, it gets more than one turn.
 CLOSE, TURNS_IF_CLOSE = 0.7, 5
-# RustPython has a fast library for big integers, and neither is clearly ahead. Here,
-# natrix may take a little longer, by this factor.
-ABOUT_EQUAL = {("big_integer_powers", "RustPython"): 1.5, ("big_integer_to_text", "RustPython"): 1.5}
+# RustPython has fast libraries for big integers and for hashes, and neither is clearly
+# ahead. Here, natrix may take a little longer, by this factor.
+ABOUT_EQUAL = {
+    ("big_integer_powers", "RustPython"): 1.5,
+    ("big_integer_to_text", "RustPython"): 1.5,
+    ("blake2_hash", "RustPython"): 1.5,
+    ("shake_hash", "RustPython"): 1.5,
+}
 
 # The version that the demo page has, too.
 RELEASE = "https://github.com/RustPython/RustPython/releases/download/2026-12-28-main-114/"

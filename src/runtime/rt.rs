@@ -39,9 +39,15 @@ fn run_program() -> i32 {
             code = report(raised);
             py_object_release(raised);
         }
+        if code == 0 {
+            code = *ENDED_WITH.0.get();
+        }
         release_postponed();
         #[cfg(natrix_check)]
-        collect_circles();
+        {
+            run_finalizers();
+            collect_circles();
+        }
     }
     close_files();
     check_leaks();
@@ -513,15 +519,31 @@ pub unsafe extern "C" fn py_str_append_int(s: *mut PyStr, n: i64) -> *const PySt
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn py_str_repeat(s: *const PyStr, count: i64) -> *const PyStr {
+pub unsafe extern "C" fn py_str_repeat(s: *const PyStr, count: i64, line: i64) -> *const PyStr {
     let text = text(s);
-    let count = if text.is_empty() { 0 } else { count.max(0) as usize };
-    let len = text.len().checked_mul(count).unwrap_or(usize::MAX);
-    let result = heap::allocate(len);
-    for _ in 0..count {
-        push(result, text, (*s).chars);
+    let count = if text.is_empty() { 0 } else { repetitions(count) };
+    guard(|| {
+        let len = text.len().checked_mul(count).filter(|len| *len <= isize::MAX as usize);
+        let len = len.unwrap_or_else(|| fail(line, "OverflowError: repeated string is too long"));
+        check_room(len, line);
+        let result = heap::allocate(len);
+        for _ in 0..count {
+            push(result, text, (*s).chars);
+        }
+        result
+    })
+}
+
+/// How often to repeat something. In a browser, a number can be too large even for that.
+fn repetitions(count: i64) -> usize {
+    usize::try_from(count.max(0)).unwrap_or(usize::MAX)
+}
+
+/// Fails if so much memory is not available. Asking is only worth it for a lot of memory.
+fn check_room(size: usize, line: i64) {
+    if size > 1 << 24 && Vec::<u8>::new().try_reserve_exact(size).is_err() {
+        fail(line, "MemoryError");
     }
-    result
 }
 
 #[no_mangle]
@@ -845,11 +867,13 @@ fn slice_bounds(lower: i64, upper: i64, len: usize) -> std::ops::Range<usize> {
 
 #[no_mangle]
 pub unsafe extern "C" fn py_str_slice(s: *const PyStr, lower: i64, upper: i64) -> *const PyStr {
-    let (text, chars) = (text(s), (*s).chars);
+    let chars = (*s).chars;
     let range = slice_bounds(lower, upper, chars);
-    if chars == text.len() {
-        return new_str(&text[range]);
+    // This is a text of ASCII, or bytes.
+    if chars == (*s).len {
+        return new_bytes(&raw(s)[range]);
     }
+    let text = text(s);
     new_str(&text[char_offset(s, range.start)..char_offset(s, range.end)])
 }
 
@@ -895,9 +919,7 @@ pub unsafe extern "C" fn py_str_upper(s: *const PyStr) -> *const PyStr {
     if text.is_ascii() {
         return new_str(&text.to_ascii_uppercase());
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    text.chars().for_each(|c| push_upper(c, &mut out));
-    new_str(&out)
+    new_str(&change_case(text, 0x20, |_, c, out| push_upper(c, out)))
 }
 
 #[no_mangle]
@@ -906,9 +928,51 @@ pub unsafe extern "C" fn py_str_lower(s: *const PyStr) -> *const PyStr {
     if text.is_ascii() {
         return new_str(&text.to_ascii_lowercase());
     }
-    let mut out = String::with_capacity(text.len() + 8);
-    text.char_indices().for_each(|(i, c)| push_lower(text, i, c, &mut out));
-    new_str(&out)
+    new_str(&change_case(text, 0, |i, c, out| push_lower(text, i, c, out)))
+}
+
+/// Changes the case of a text. Letters that Latin and Cyrillic texts have, and ASCII, change
+/// here, at the same place and with the same size. `other` appends all others, each with its
+/// offset. `from` is 0x20 to get capitals, and otherwise 0.
+fn change_case(text: &str, from: u32, mut other: impl FnMut(usize, char, &mut String)) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte < 0x80 {
+            // SAFETY: an ASCII character stays one.
+            unsafe { out.as_mut_vec() }.push(if (byte ^ from as u8 ^ 0x20).wrapping_sub(0x61) < 26 { byte ^ 0x20 } else { byte });
+            i += 1;
+            continue;
+        }
+        if matches!(byte, 0xc3 | 0xd0 | 0xd1) {
+            let code = (byte as u32 & 31) << 6 | (bytes[i + 1] as u32 & 63);
+            let found = match code {
+                // ÷ and × are no letters, and ß and ÿ have no capital nearby.
+                0xd7 | 0xf7 => Some(code),
+                0xdf | 0xff if from != 0 => None,
+                0xc0..=0xff => Some(code & !0x20 | (from ^ 0x20)),
+                // А to я, and then the other letters of Slavic languages.
+                0x410..=0x44f => Some(0x410 + ((code - 0x410) & 0x1f) + (from ^ 0x20)),
+                0x400..=0x40f => Some(if from != 0 { code } else { code + 0x50 }),
+                0x450..=0x45f => Some(if from != 0 { code - 0x50 } else { code }),
+                _ => None,
+            };
+            // `ß` is in lower case already, and one bit away from `ÿ`.
+            let found = if code == 0xdf && from == 0 { Some(code) } else { found };
+            if let Some(code) = found {
+                // SAFETY: these are the two bytes of a character below 0x800.
+                unsafe { out.as_mut_vec() }.extend_from_slice(&[0xc0 | (code >> 6) as u8, 0x80 | (code & 63) as u8]);
+                i += 2;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().expect("there are more bytes");
+        other(i, c, &mut out);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// What Python regards as white space, which is slightly more than Rust does.
@@ -1463,6 +1527,30 @@ pub unsafe extern "C" fn py_str_to_int(s: *const PyStr, base: i64, line: i64) ->
     })
 }
 
+/// The upper half of the bits of a NaN that a program makes with `float("nan")`. In Python
+/// that is an object, which containers find although it is not equal to itself. Here each
+/// one gets a number of its own in the lower half.
+const NAMED_NAN: u64 = 0x7ff8_6e61;
+
+fn is_named_nan(bits: u64) -> bool {
+    bits >> 32 & 0x7fff_ffff == NAMED_NAN
+}
+
+/// All of them in JSON are the same object.
+const JSON_NAN: u64 = NAMED_NAN << 32 | u32::MAX as u64;
+
+fn named_nan(negative: bool) -> f64 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    f64::from_bits((negative as u64) << 63 | NAMED_NAN << 32 | number as u64)
+}
+
+/// The value as Python has it, without a number of its own.
+fn plain_nan(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if is_named_nan(bits) { f64::from_bits(bits & 1 << 63 | f64::NAN.to_bits()) } else { value }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn py_str_to_float(s: *const PyStr, line: i64) -> f64 {
     guard(|| {
@@ -1478,7 +1566,7 @@ pub unsafe extern "C" fn py_str_to_float(s: *const PyStr, line: i64) -> f64 {
         let misplaced = digits.contains('_') && digits.contains(|c: char| c.is_ascii_alphabetic() && !matches!(c, 'e' | 'E'))
             || ["_e", "_E", "e_", "E_"].iter().any(|pair| digits.contains(pair));
         let value = without_underscores(&digits).filter(|_| !misplaced).and_then(|digits| digits.parse().ok());
-        value.unwrap_or_else(|| {
+        value.map(|value: f64| if value.is_nan() { named_nan(value.is_sign_negative()) } else { value }).unwrap_or_else(|| {
             let mut message = "ValueError: could not convert string to float: ".to_string();
             str_repr(text(s), &mut message);
             fail(line, &message)
@@ -1716,7 +1804,7 @@ unsafe fn kinds_equal(first: i64, a: u64, second: i64, b: u64) -> bool {
     let ((first, a), (second, b)) = (resolve_value(first, a), resolve_value(second, b));
     match (first, second) {
         (KIND_INT | KIND_BOOL, KIND_INT | KIND_BOOL) => a == b,
-        (KIND_FLOAT, KIND_FLOAT) => f64::from_bits(a) == f64::from_bits(b),
+        (KIND_FLOAT, KIND_FLOAT) => f64::from_bits(a) == f64::from_bits(b) || a == b && is_named_nan(a),
         (KIND_FLOAT, KIND_INT | KIND_BOOL) => py_int_float_compare(b as i64, f64::from_bits(a), 0) != 0,
         (KIND_INT | KIND_BOOL, KIND_FLOAT) => py_int_float_compare(a as i64, f64::from_bits(b), 0) != 0,
         (KIND_BIG, KIND_FLOAT) => py_big_float_compare(a, f64::from_bits(b), 0) != 0,
@@ -1728,12 +1816,14 @@ unsafe fn kinds_equal(first: i64, a: u64, second: i64, b: u64) -> bool {
             imag == 0.0 && kinds_equal(KIND_FLOAT, real.to_bits(), second, b)
         }
         (KIND_INT | KIND_BIG | KIND_BOOL | KIND_FLOAT, KIND_COMPLEX) => kinds_equal(second, b, first, a),
-        (KIND_OBJECT, KIND_OBJECT) => objects_equal(a as *mut PyObject, b as *mut PyObject),
+        // Containers look whether it is the same object first.
+        (KIND_OBJECT, KIND_OBJECT) => a == b || objects_equal(a as *mut PyObject, b as *mut PyObject),
         // Both can be None.
-        (KIND_OBJECT, KIND_NONE) | (KIND_NONE, KIND_OBJECT) => a == b,
+        (KIND_OBJECT, KIND_NONE) => a == b || object_equals(a, second, b),
+        (KIND_NONE, KIND_OBJECT) => a == b || object_equals(b, first, a),
         (KIND_SET | KIND_FROZENSET, KIND_SET | KIND_FROZENSET) => compare_sets(a as *const PySet, b as *const PySet, EQUAL),
-        (KIND_OBJECT, KIND_INT | KIND_BIG | KIND_BOOL | KIND_FLOAT | KIND_COMPLEX) => object_equals_number(a, second, b),
-        (KIND_INT | KIND_BIG | KIND_BOOL | KIND_FLOAT | KIND_COMPLEX, KIND_OBJECT) => object_equals_number(b, first, a),
+        (KIND_OBJECT, _) => object_equals(a, second, b),
+        (_, KIND_OBJECT) => object_equals(b, first, a),
         _ if first != second => false,
         (KIND_STR | KIND_BYTES, _) => a == b || raw(a as *const PyStr) == raw(b as *const PyStr),
         (KIND_LIST, _) => lists_equal(a as *const PyList, b as *const PyList),
@@ -1743,18 +1833,93 @@ unsafe fn kinds_equal(first: i64, a: u64, second: i64, b: u64) -> bool {
     }
 }
 
-/// Whether an object in a container is equal to a number there. Only the numbers of
-/// the library can be. Equal numbers have the same hash, and if it is the same, nothing
-/// here can tell whether they are equal.
-unsafe fn object_equals_number(object: u64, kind: i64, number: u64) -> bool {
-    if object == 0 || !matches!(class_data((*(object as *mut PyObject)).class).name.as_str(), "fractions\u{a6}Fraction" | "decimal\u{a6}Decimal") {
-        return false;
+/// Whether an object is equal to a value that is not an object of a class.
+#[cold]
+unsafe fn object_equals(object: u64, kind: i64, value: u64) -> bool {
+    object != 0 && ask_equal(object as *mut PyObject, kind, value) == Some(true)
+}
+
+/// Asks the `__eq__` of an object about any value. `None` if it has none, or if that
+/// returns NotImplemented.
+unsafe fn ask_equal(object: *mut PyObject, kind: i64, value: u64) -> Option<bool> {
+    let class = class_data((*object).class);
+    let (usual, owner) = class.hooks[HOOK_EQ]?;
+    let (owner, takes_none) = (owner & !TAKES_NONE, owner & TAKES_NONE != 0);
+    let is_none = kind == KIND_NONE || kind == KIND_OBJECT && value == 0;
+    let is_related = kind == KIND_OBJECT && !is_none && is_subclass((*(value as *const PyObject)).class, owner);
+    let (function, is_mixed) = match &class.equality {
+        _ if is_related => (usual, false),
+        Equality::Never => return None,
+        Equality::Tuple(_) => {
+            let own: Vec<(i64, u64)> = named_items(object)?.collect();
+            let others: Vec<(i64, u64)> = match kind {
+                KIND_TUPLE => {
+                    let tuple = value as *const PyTuple;
+                    tuple_items(tuple).iter().enumerate().map(|(i, item)| (tuple_kind(tuple, i), *item)).collect()
+                }
+                KIND_OBJECT if !is_none => named_items(value as *const PyObject)?.collect(),
+                _ => return None,
+            };
+            return Some(own.len() == others.len() && own.iter().zip(others).all(|((first, a), (second, b))| kinds_equal(*first, *a, second, b)));
+        }
+        Equality::Asks(other) if is_none || other.accepts(kind, value) => (other.function, other.is_mixed),
+        _ if is_none && takes_none => (usual, false),
+        _ if is_none => return None,
+        _ => {
+            let (first, second) = (type_name(KIND_OBJECT, object as u64), type_name(kind, value));
+            fail(0, &format!("NotImplementedError: natrix cannot compare {first} with {second} in a container; use only one of them there"))
+        }
+    };
+    // Compiled functions own their arguments.
+    py_object_retain(object);
+    retain_values(kind, [&value]);
+    let other = if is_mixed && !is_none { py_mixed_new(kind, value) as u64 } else { value };
+    let function: unsafe extern "C" fn(*mut PyObject, *mut u8) -> u8 = std::mem::transmute(function);
+    let result = function(object, other as usize as *mut u8) != 0;
+    if !py_raised.is_null() && class_data((*py_raised).class).name == "@NotImplemented" {
+        // This is how compiled methods return NotImplemented.
+        py_object_release(std::mem::replace(&mut py_raised, std::ptr::null_mut()));
+        return None;
     }
-    if hash_value(KIND_OBJECT, object) != hash_value(kind, number) {
-        return false;
+    check_raised();
+    Some(result)
+}
+
+impl OtherEqual {
+    unsafe fn accepts(&self, kind: i64, value: u64) -> bool {
+        self.accepts.iter().any(|(wanted, detail)| {
+            // A small number can be an int of any size too.
+            let same = *wanted == kind || *wanted == KIND_BIG && kind == KIND_INT;
+            same && match kind {
+                KIND_OBJECT => *detail as usize == (*(value as *const PyObject)).class,
+                KIND_LIST => items(value as *const PyList).is_empty() || (*(value as *const PyList)).kind & 255 == *detail,
+                KIND_DICT => (*(value as *const PyDict)).len == 0 || (*(value as *const PyDict)).kind & 0xffff == *detail,
+                KIND_SET | KIND_FROZENSET => set(value as *const PySet).len == 0 || set(value as *const PySet).kind & 255 == *detail,
+                _ => true,
+            }
+        })
     }
-    let (first, second) = (type_name(KIND_OBJECT, object), type_name(kind, number));
-    fail(0, &format!("NotImplementedError: natrix cannot compare {first} with {second} in a container; use only one of them there"))
+}
+
+/// Whether this is a `Fraction` or `Decimal`.
+unsafe fn is_library_number(object: u64) -> bool {
+    object != 0 && matches!(class_data((*(object as *mut PyObject)).class).name.as_str(), "fractions\u{a6}Fraction" | "decimal\u{a6}Decimal")
+}
+
+/// The sign, the digits without zeros at both ends, and the exponent of a decimal number.
+fn decimal_parts(text: &str) -> Option<(bool, String, i64)> {
+    let (text, negative) = text.strip_prefix('-').map_or((text, false), |rest| (rest, true));
+    let (digits, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exponent: i64 = exponent.trim_start_matches('+').parse().ok()?;
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let all = format!("{whole}{fraction}");
+    if all.is_empty() || !all.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let found = all.trim_end_matches('0');
+    let exponent = exponent - fraction.len() as i64 + (all.len() - found.len()) as i64;
+    let found = found.trim_start_matches('0');
+    Some(if found.is_empty() { (false, String::new(), 0) } else { (negative, found.into(), exponent) })
 }
 
 /// Compares two values. The outcome is `None` if a NaN decides it, unless the
@@ -1855,7 +2020,7 @@ unsafe fn value_repr(kind: i64, value: u64, out: &mut String) {
         KIND_OBJECT => object_repr(value as *mut PyObject, out),
         KIND_ITEMS | KIND_KEYS | KIND_VALUES => view_repr(kind, value as *const PyDict, out),
         KIND_GENERATOR => {
-            let description = text((*(value as *const PyGenerator)).description);
+            let description = generator_description(value as *const PyGenerator);
             out.push_str(&format!("<{description} at 0x{value:016X}>"));
         }
         KIND_TASK => out.push_str(&task_repr(value as *const PyTask)),
@@ -1936,7 +2101,8 @@ pub unsafe extern "C" fn py_list_release(list: *mut PyList) {
     }
     let kind = (*list).kind;
     let items = Vec::from_raw_parts((*list).items, (*list).len, (*list).capacity);
-    release_values(kind, &items);
+    // Like CPython, which shows if the items have a `__del__`.
+    release_values(kind, items.iter().rev());
     #[cfg(not(natrix_check))]
     drop(Box::from_raw(list));
     #[cfg(natrix_check)]
@@ -1996,14 +2162,17 @@ pub unsafe extern "C" fn py_list_concat(a: *const PyList, b: *const PyList) -> *
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn py_list_repeat(list: *const PyList, count: i64) -> *mut PyList {
-    let count = count.max(0) as usize;
-    if items(list).len().checked_mul(count).map_or(true, |len| len > isize::MAX as usize / 8) {
-        fatal("MemoryError: list is too long");
-    }
-    let repeated = items(list).repeat(count);
-    retain_values((*list).kind, &repeated);
-    new_list((*list).kind, repeated)
+pub unsafe extern "C" fn py_list_repeat(list: *const PyList, count: i64, line: i64) -> *mut PyList {
+    let count = if items(list).is_empty() { 0 } else { repetitions(count) };
+    guard(|| {
+        match items(list).len().checked_mul(count) {
+            Some(len) if len <= isize::MAX as usize / 8 => check_room(len * 8, line),
+            _ => fail(line, "MemoryError"),
+        }
+        let repeated = items(list).repeat(count);
+        retain_values((*list).kind, &repeated);
+        new_list((*list).kind, repeated)
+    })
 }
 
 #[no_mangle]
@@ -2019,8 +2188,26 @@ pub unsafe extern "C" fn py_list_equal(a: *const PyList, b: *const PyList) -> u8
     guard(|| lists_equal(a, b) as u8)
 }
 
+/// Like `kinds_equal`, for what a list of floats holds, which can be None.
+#[inline]
+unsafe fn floats_equal(a: u64, b: u64) -> bool {
+    f64::from_bits(a) == f64::from_bits(b) || a == b && kinds_equal(KIND_FLOAT, a, KIND_FLOAT, b)
+}
+
+/// The same for integers without a limit.
+#[inline]
+unsafe fn bigs_equal(a: u64, b: u64) -> bool {
+    a == b || !(is_small(a) && is_small(b)) && kinds_equal(KIND_BIG, a, KIND_BIG, b)
+}
+
 unsafe fn lists_equal(a: *const PyList, b: *const PyList) -> bool {
     let (x, y) = (items(a), items(b));
+    match ((*a).kind, (*b).kind) {
+        (KIND_INT, KIND_INT) => return x == y,
+        (KIND_BIG, KIND_BIG) => return x.len() == y.len() && x.iter().zip(y).all(|(x, y)| bigs_equal(*x, *y)),
+        (KIND_FLOAT, KIND_FLOAT) => return x.len() == y.len() && x.iter().zip(y).all(|(x, y)| floats_equal(*x, *y)),
+        _ => {}
+    }
     let _inside = if (*a).kind & 255 == KIND_MIXED { Inside::compare() } else { Inside::PLAIN };
     // The same items are equal in Python, even those that are NaN.
     a == b || x.len() == y.len() && x.iter().zip(y).all(|(x, y)| kinds_equal((*a).kind, *x, (*b).kind, *y))
@@ -2409,6 +2596,12 @@ pub unsafe extern "C" fn py_list_insert(list: *mut PyList, index: i64, item: u64
 
 unsafe fn position(list: *const PyList, item: u64) -> Option<usize> {
     check_alive(list);
+    match (*list).kind {
+        KIND_INT => return items(list).iter().position(|x| *x == item),
+        KIND_BIG => return items(list).iter().position(|x| bigs_equal(*x, item)),
+        KIND_FLOAT => return items(list).iter().position(|x| floats_equal(*x, item)),
+        _ => {}
+    }
     // An `__eq__` method could change the list, so look at it anew each time.
     let mut index = 0;
     while index < (*list).len {
@@ -2469,7 +2662,7 @@ pub unsafe extern "C" fn py_list_count(list: *const PyList, item: u64) -> i64 {
 #[no_mangle]
 pub unsafe extern "C" fn py_list_clear(list: *mut PyList) {
     let removed = edit(list, std::mem::take);
-    release_values((*list).kind, &removed);
+    release_values((*list).kind, removed.iter().rev());
 }
 
 #[no_mangle]
@@ -2577,7 +2770,7 @@ pub unsafe extern "C" fn py_tuple_release(tuple: *mut PyTuple) {
     }
     // Not through `tuple_items`, which would complain about the count of 0.
     let len = (*tuple).len;
-    for (i, item) in std::slice::from_raw_parts(tuple.add(1) as *const u64, len).iter().enumerate() {
+    for (i, item) in std::slice::from_raw_parts(tuple.add(1) as *const u64, len).iter().enumerate().rev() {
         release_values(tuple_kind(tuple, i), [item]);
     }
     #[cfg(not(natrix_check))]
@@ -2804,6 +2997,11 @@ struct ClassData {
     is_hashable: bool,
     /// Whether objects can refer to themselves through others.
     is_tracked: bool,
+    /// Whether something happens when an object is freed: it has a `__del__`, or there
+    /// can be weak references to it. Such objects are always tracked.
+    is_watched: bool,
+    /// How many bytes objects have in front of them, see [`hidden`] and [`watched`].
+    hidden: usize,
     special: Special,
     /// The kinds of the attributes.
     fields: Vec<i64>,
@@ -2813,7 +3011,27 @@ struct ClassData {
     /// members of an `IntEnum` or `StrEnum`.
     counts_as: Option<usize>,
     /// Methods that the runtime calls, with the classes that a second operand must have.
-    hooks: [Option<(*const u8, usize)>; 10],
+    hooks: [Option<(*const u8, usize)>; 12],
+    /// For what the `__eq__` there does not accept.
+    equality: Equality,
+}
+
+/// How the objects of a class compare with what its usual `__eq__` does not accept.
+enum Equality {
+    /// The compiler did not expect this, or could not compile it.
+    Unknown,
+    Never,
+    /// The attributes that hold the items of a named tuple.
+    Tuple(Vec<usize>),
+    Asks(OtherEqual),
+}
+
+struct OtherEqual {
+    function: *const u8,
+    /// Whether it takes a mixed value, or just a pointer.
+    is_mixed: bool,
+    /// The kinds that it accepts, each with the number of a class or the kinds of items.
+    accepts: Vec<(i64, i64)>,
 }
 
 // The positions in `HOOKS` in the type analysis.
@@ -2827,6 +3045,9 @@ const HOOK_GE: usize = 6;
 const HOOK_LEN: usize = 7;
 const HOOK_BOOL: usize = 8;
 const HOOK_HASH: usize = 9;
+const HOOK_DEL: usize = 10;
+/// Of weak references, for when their object has been freed.
+const HOOK_LOST: usize = 11;
 
 static CLASSES: Single<Vec<ClassData>> = Single(std::cell::UnsafeCell::new(Vec::new()));
 
@@ -2846,11 +3067,14 @@ pub unsafe extern "C" fn py_class_define(id: i64, name: *const PyStr) {
         bases: Vec::new(),
         is_hashable: true,
         is_tracked: false,
+        is_watched: false,
+        hidden: 0,
         special,
         fields: Vec::new(),
         owning: Vec::new(),
         counts_as: None,
-        hooks: [None; 10],
+        hooks: [None; 12],
+        equality: Equality::Unknown,
     };
     (*CLASSES.0.get()).push(class);
 }
@@ -2866,12 +3090,13 @@ pub unsafe extern "C" fn py_class_base(id: i64, base: i64) {
     }
 }
 
-/// Adds 1 if objects cannot be dict keys, and 2 if they can refer to each other
-/// in a circle.
+/// Adds 1 if objects cannot be dict keys, 2 if they can refer to each other
+/// in a circle, and 4 if something happens when one is freed.
 #[no_mangle]
 pub unsafe extern "C" fn py_class_flags(id: i64, flags: i64) {
     let class = &mut (&mut *CLASSES.0.get())[id as usize];
-    (class.is_hashable, class.is_tracked) = (flags & 1 == 0, flags & 2 != 0);
+    (class.is_hashable, class.is_tracked, class.is_watched) = (flags & 1 == 0, flags & 6 != 0, flags & 4 != 0);
+    class.hidden = if class.is_watched { 2 * HIDDEN } else if class.is_tracked { HIDDEN } else { 0 };
 }
 
 #[no_mangle]
@@ -2891,6 +3116,43 @@ pub unsafe extern "C" fn py_class_value(id: i64, field: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn py_class_hook(id: i64, hook: i64, function: *const u8, owner: i64) {
     (&mut *CLASSES.0.get())[id as usize].hooks[hook as usize] = Some((function, owner as usize));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_class_equality_never(id: i64) {
+    (&mut *CLASSES.0.get())[id as usize].equality = Equality::Never;
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_class_equality_tuple(id: i64) {
+    (&mut *CLASSES.0.get())[id as usize].equality = Equality::Tuple(Vec::new());
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_class_equality_field(id: i64, field: i64) {
+    if let Equality::Tuple(fields) = &mut (&mut *CLASSES.0.get())[id as usize].equality {
+        fields.push(field as usize);
+    }
+}
+
+/// The kinds and values of the items, if an object is a named tuple.
+unsafe fn named_items(object: *const PyObject) -> Option<impl Iterator<Item = (i64, u64)>> {
+    let class = class_data((*object).class);
+    let Equality::Tuple(fields) = &class.equality else { return None };
+    Some(fields.iter().map(move |field| (class.fields[*field], *attributes(object as *mut PyObject).add(*field))))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_class_equality(id: i64, function: *const u8, is_mixed: i64) {
+    let equality = OtherEqual { function, is_mixed: is_mixed != 0, accepts: Vec::new() };
+    (&mut *CLASSES.0.get())[id as usize].equality = Equality::Asks(equality);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn py_class_equality_with(id: i64, kind: i64, detail: i64) {
+    if let Equality::Asks(equality) = &mut (&mut *CLASSES.0.get())[id as usize].equality {
+        equality.accepts.push((kind, detail));
+    }
 }
 
 #[no_mangle]
@@ -2966,7 +3228,7 @@ pub unsafe extern "C" fn py_object_new(class: i64) -> *mut PyObject {
     let fields = data.fields.len();
     let object = if data.is_tracked {
         collect_if_due();
-        heap::allocate_block(object_size(fields) + HIDDEN).add(HIDDEN) as *mut PyObject
+        heap::allocate_block(object_size(fields) + data.hidden).add(data.hidden) as *mut PyObject
     } else {
         heap::allocate_block(object_size(fields)) as *mut PyObject
     };
@@ -2974,6 +3236,9 @@ pub unsafe extern "C" fn py_object_new(class: i64) -> *mut PyObject {
     std::ptr::write_bytes(attributes(object), 0, attribute_words(fields));
     if data.is_tracked {
         track(object);
+    }
+    if data.is_watched {
+        watch(object);
     }
     object
 }
@@ -2998,26 +3263,41 @@ pub unsafe extern "C" fn py_object_release(object: *mut PyObject) {
     }
     // Freeing an object can free others, and those yet others. A long linked
     // list would need too much stack, so they have to wait their turn.
-    struct Waiting {
-        busy: bool,
-        objects: Vec<*mut PyObject>,
-    }
-    static WAITING: Single<Waiting> = Single(std::cell::UnsafeCell::new(Waiting { busy: false, objects: Vec::new() }));
     let waiting = WAITING.0.get();
     if (*waiting).busy {
         return (*waiting).objects.push(object);
     }
     (*waiting).busy = true;
     free_object(object);
-    while let Some(next) = (*waiting).objects.pop() {
+    if (*waiting).objects.is_empty() {
+        (*waiting).busy = false;
+        return;
+    }
+    let mut done = 0;
+    loop {
+        // The first one that was added comes next, with all that it leads to.
+        (&mut (*waiting).objects)[done..].reverse();
+        let Some(next) = (*waiting).objects.pop() else { break };
+        done = (*waiting).objects.len();
         free_object(next);
     }
     (*waiting).busy = false;
 }
 
+/// Objects without owners, which are freed once the current one is.
+struct Waiting {
+    busy: bool,
+    objects: Vec<*mut PyObject>,
+}
+
+static WAITING: Single<Waiting> = Single(std::cell::UnsafeCell::new(Waiting { busy: false, objects: Vec::new() }));
+
 unsafe fn free_object(object: *mut PyObject) {
+    let ClassData { fields, owning, is_tracked, is_watched, hidden, .. } = class_data((*object).class);
+    if *is_watched && !may_end(object) {
+        return;
+    }
     close_with(object);
-    let ClassData { fields, owning, is_tracked, .. } = class_data((*object).class);
     if *is_tracked {
         untrack(object);
     }
@@ -3026,11 +3306,11 @@ unsafe fn free_object(object: *mut PyObject) {
     }
     #[cfg(not(natrix_check))]
     {
-        let hidden = if *is_tracked { HIDDEN } else { 0 };
-        heap::free_block((object as *mut u8).sub(hidden), object_size(fields.len()) + hidden);
+        heap::free_block((object as *mut u8).sub(*hidden), object_size(fields.len()) + hidden);
     }
     #[cfg(natrix_check)]
     {
+        let _ = (fields, hidden);
         // Kept and marked as dead, so that later use is noticed.
         (*object).refs = DEAD;
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
@@ -3151,13 +3431,14 @@ unsafe fn compare_objects(a: *mut PyObject, b: *mut PyObject, index: usize, refl
     call_comparison(a, b, index).or_else(|| if b_first { None } else { call_comparison(b, a, reflected) })
 }
 
+/// In the class that a comparison method accepts, if the method can also get None.
+const TAKES_NONE: usize = 1 << 30;
+
 /// Calls a comparison method. `None` if there is none that accepts `other`.
 unsafe fn call_comparison(object: *mut PyObject, other: *mut PyObject, index: usize) -> Option<bool> {
     let (function, owner) = hook(object, index)?;
-    if other.is_null() {
-        return None;
-    }
-    if !is_subclass((*other).class, owner) {
+    let takes_none = owner & TAKES_NONE != 0;
+    if if other.is_null() { !takes_none } else { !is_subclass((*other).class, owner & !TAKES_NONE) } {
         return None;
     }
     // Compiled functions own their arguments.
@@ -3178,7 +3459,10 @@ unsafe fn objects_equal(a: *mut PyObject, b: *mut PyObject) -> bool {
     if let (Some((first, name)), Some((second, other))) = (bound_method(a), bound_method(b)) {
         return first == second && name == other;
     }
-    compare_objects(a, b, HOOK_EQ, HOOK_EQ).unwrap_or(std::ptr::eq(a, b))
+    let ask = |object: *mut PyObject, other: *mut PyObject| if object.is_null() { None } else { ask_equal(object, KIND_OBJECT, other as u64) };
+    let b_first = !a.is_null() && !b.is_null() && (*a).class != (*b).class && is_subclass((*b).class, (*a).class);
+    let (first, second) = if b_first { (b, a) } else { (a, b) };
+    ask(first, second).or_else(|| ask(second, first)).unwrap_or(std::ptr::eq(a, b))
 }
 
 /// Evaluates an ordering such as `a < b`, given the index of its method.
@@ -3324,6 +3608,9 @@ struct Tracked {
 
 const FEW_OBJECTS: usize = 10_000;
 
+/// Whether the program lets the search run by itself, see `gc.disable`.
+static COLLECTS: Single<bool> = Single(std::cell::UnsafeCell::new(true));
+
 static TRACKED: Single<Tracked> =
     Single(std::cell::UnsafeCell::new(Tracked { objects: Vec::new(), limit: FEW_OBJECTS }));
 
@@ -3351,9 +3638,22 @@ unsafe fn untrack(object: *mut PyObject) {
 unsafe fn collect_if_due() {
     let tracked = TRACKED.0.get();
     if (*tracked).objects.len() >= (*tracked).limit {
+        if *RUNS_CODE.0.get() {
+            // It could run code of the program, so it has to wait.
+            return *IS_PENDING.0.get() = true;
+        }
         collect_circles();
-        (*tracked).limit = ((*tracked).objects.len() * 2).max(FEW_OBJECTS);
+        note_collected();
     }
+}
+
+/// Sets how many objects there can be before the next search.
+unsafe fn note_collected() {
+    let tracked = TRACKED.0.get();
+    (*tracked).limit = match *COLLECTS.0.get() {
+        true => ((*tracked).objects.len() * 2).max(FEW_OBJECTS),
+        false => usize::MAX,
+    };
 }
 
 /// The marker for a tracked object that is in use.
@@ -3394,7 +3694,23 @@ unsafe fn visit_parts(kind: i64, value: u64, mut visit: impl FnMut(i64, u64)) {
             let object = value as *mut PyObject;
             let fields = &class_data((*object).class).fields;
             fields.iter().enumerate().for_each(|(i, kind)| visit(*kind, *attributes(object).add(i)));
+            let kept = (*KEPT.0.get()).as_ref().and_then(|kept| kept.get(&value));
+            kept.into_iter().flatten().for_each(|(kind, value)| visit(*kind, *value));
         }
+        KIND_GENERATOR => {
+            let generator = value as *mut PyGenerator;
+            let places = generator.add(1) as *const u64;
+            for (place, kind) in owned_places(generator) {
+                visit(kind, *places.add(place));
+            }
+            if (*generator).has_value != 0 {
+                visit(if (*generator).state == FINISHED { (*generator).result_kind } else { (*generator).item_kind }, (*generator).value);
+            }
+            if (*generator).has_sent != 0 {
+                visit((*generator).sent_kind, (*generator).sent);
+            }
+        }
+        KIND_TASK => visit_task(value as *const PyTask, &mut visit),
         KIND_MIXED if value != 0 => visit((*(value as *const PyMixed)).kind as i64, (*(value as *const PyMixed)).value),
         _ => {}
     }
@@ -3402,7 +3718,7 @@ unsafe fn visit_parts(kind: i64, value: u64, mut visit: impl FnMut(i64, u64)) {
 
 /// Whether a value can lead to a tracked object.
 unsafe fn may_lead_on(kind: i64, value: u64) -> bool {
-    let holds = |kind: i64| matches!(kind & 255, KIND_LIST | KIND_DICT | KIND_SET | KIND_FROZENSET | KIND_TUPLE | KIND_OBJECT | KIND_MIXED);
+    let holds = |kind: i64| matches!(kind & 255, KIND_GENERATOR | KIND_TASK | KIND_LIST | KIND_DICT | KIND_SET | KIND_FROZENSET | KIND_TUPLE | KIND_OBJECT | KIND_MIXED);
     if value == 0 {
         return false;
     }
@@ -3415,6 +3731,8 @@ unsafe fn may_lead_on(kind: i64, value: u64) -> bool {
             (0..(*tuple).len).any(|i| holds(tuple_kind(tuple, i)))
         }
         KIND_MIXED => holds((*(value as *const PyMixed)).kind as i64),
+        KIND_GENERATOR => (*(value as *const PyGenerator)).is_coroutine <= 1,
+        KIND_TASK => true,
         // The compiler makes sure that no circle leads through others.
         KIND_OBJECT => class_data((*(value as *const PyObject)).class).is_tracked,
         _ => false,
@@ -3456,8 +3774,8 @@ impl Search {
     }
 }
 
-/// Frees tracked objects that nothing outside of circles refers to.
-unsafe fn collect_circles() {
+/// Tracked objects and containers that nothing outside of circles refers to.
+unsafe fn find_garbage() -> (Vec<*mut PyObject>, Vec<(i64, u64)>) {
     let objects = (*TRACKED.0.get()).objects.clone();
     let mut search = Search::default();
     let mut containers = Vec::new();
@@ -3473,23 +3791,71 @@ unsafe fn collect_circles() {
     }
     let objects_in_use = objects.iter().map(|object| (KIND_OBJECT, *object as u64));
     let objects_in_use: Vec<_> = objects_in_use.filter(|(_, object)| hidden(*object as *mut PyObject).1 > 0).collect();
-    let containers_in_use: Vec<_> = containers.into_iter().filter(|(_, value)| search.containers[value] > 0).collect();
+    let containers_in_use: Vec<_> = containers.iter().copied().filter(|(_, value)| search.containers[value] > 0).collect();
     for (kind, value) in objects_in_use.into_iter().chain(containers_in_use) {
         search.use_value(kind, value);
         while let Some((kind, value)) = search.waiting.pop() {
             visit_parts(kind, value, |kind, value| search.use_value(kind, value));
         }
     }
-    let garbage: Vec<_> = objects.into_iter().filter(|object| hidden(*object).1 != IN_USE).collect();
-    // They must all stay until none of them refers to another one any more.
-    garbage.iter().for_each(|object| (**object).refs += 1);
-    for object in &garbage {
-        for (i, kind) in class_data((**object).class).fields.iter().enumerate() {
-            let old = std::mem::replace(&mut *attributes(*object).add(i), 0);
-            release_values(*kind, [&old]);
+    containers.retain(|(_, value)| search.containers[value] != IN_USE);
+    (objects.into_iter().filter(|object| hidden(*object).1 != IN_USE).collect(), containers)
+}
+
+/// Frees tracked objects that nothing outside of circles refers to. Returns how many
+/// objects and containers there were.
+unsafe fn collect_circles() -> usize {
+    let mut count = 0;
+    loop {
+        let (mut garbage, containers) = find_garbage();
+        // They must all stay until none of them refers to another one any more.
+        garbage.iter().for_each(|object| (**object).refs += 1);
+        let is_open = |(kind, value): &&(i64, u64)| *kind == KIND_GENERATOR && (*(*value as *const PyGenerator)).state != FINISHED;
+        let generators: Vec<_> = containers.iter().filter(is_open).map(|(_, value)| *value as *mut PyGenerator).collect();
+        for generator in &generators {
+            (**generator).refs += 1;
         }
+        let watched = garbage.iter().copied().filter(|object| class_data((**object).class).is_watched);
+        let watched = in_order(watched.collect());
+        watched.iter().for_each(|object| lose(*object, true));
+        let unfinished: Vec<_> = watched.into_iter().filter(|object| has_finalizer(*object)).collect();
+        // CPython has no boxes for values of several types.
+        let found = garbage.len() + containers.iter().filter(|(kind, _)| kind & 255 != KIND_MIXED).count();
+        if !unfinished.is_empty() || !generators.is_empty() {
+            let is_plain = |generator: &*mut PyGenerator| (**generator).state == 0 || !generator_description(*generator).starts_with("generator");
+            if unfinished.is_empty() && generators.iter().all(is_plain) {
+                // Python finalizes only real generators, and this frees others.
+                count = found;
+            }
+            // These can do anything, such as using one of the objects again.
+            unfinished.into_iter().for_each(|object| finalize(object));
+            for generator in generators {
+                if finish_generator(generator) {
+                    py_generator_release(generator);
+                }
+            }
+            garbage.into_iter().for_each(|object| py_object_release(object));
+            run_finalizers();
+            continue;
+        }
+        count = count.max(found);
+        for object in &garbage {
+            for (i, kind) in class_data((**object).class).fields.iter().enumerate() {
+                let old = std::mem::replace(&mut *attributes(*object).add(i), 0);
+                count += is_simple_container(*kind, old) as usize;
+                release_values(*kind, [&old]);
+            }
+            let kept = (*KEPT.0.get()).as_mut().and_then(|kept| kept.remove(&(*object as u64)));
+            kept.into_iter().flatten().for_each(|(kind, value)| release_values(kind, [&value]));
+        }
+        garbage.drain(..).for_each(|object| py_object_release(object));
+        return count;
     }
-    garbage.into_iter().for_each(|object| py_object_release(object));
+}
+
+/// Whether CPython counts a value as garbage of its own that [`may_lead_on`] leaves out.
+unsafe fn is_simple_container(kind: i64, value: u64) -> bool {
+    value != 0 && matches!(kind & 255, KIND_LIST | KIND_SET) && *(value as *const i64) == 1 && !may_lead_on(kind, value)
 }
 
 // ---- Dicts ----
@@ -3556,9 +3922,22 @@ unsafe fn hash_key(kind: i64, key: u64) -> u64 {
             (real, 0.0) => hash_key(KIND_FLOAT, real.to_bits()),
             number => mix(1, complex_hash(number) as u64),
         },
-        KIND_FLOAT if f64::from_bits(key).is_finite() => mix(1, hash_value(KIND_FLOAT, key) as u64),
+        KIND_FLOAT if !f64::from_bits(key).is_nan() => mix(1, hash_value(KIND_FLOAT, key) as u64),
         KIND_FROZENSET => mix(1, frozenset_hash(key as *const PySet) as u64),
-        KIND_OBJECT => mix(1, hash_object(key as *mut PyObject) as u64),
+        // The same as for the tuple that it is equal to.
+        KIND_OBJECT if key != 0 && matches!(class_data((*(key as *const PyObject)).class).equality, Equality::Tuple(_)) => {
+            let items = named_items(key as *const PyObject).into_iter().flatten();
+            items.fold(1, |hash, (kind, item)| mix(hash, hash_key(kind, item)))
+        }
+        KIND_OBJECT => match hash_object(key as *mut PyObject) {
+            // -1 and -2 have the same one, but the keys -1 and -2 do not.
+            -2 if is_library_number(key) => {
+                let mut written = String::new();
+                value_text(KIND_OBJECT, key, &mut written);
+                mix(1, if decimal_parts(&written) == decimal_parts("-1") { -1 } else { -2_i64 } as u64)
+            }
+            hash => mix(1, hash as u64),
+        },
         KIND_LIST | KIND_DICT | KIND_SET => unhashable(kind),
         _ => mix(1, key),
     };
@@ -6020,6 +6399,8 @@ pub struct PyGenerator {
     item_kind: i64,
     sent_kind: i64,
     result_kind: i64,
+    /// 0 for a generator, 1 for a coroutine, and more for an asynchronous generator, see
+    /// `IS_ASYNC`.
     is_coroutine: u64,
     running: u64,
 }
@@ -6039,7 +6420,7 @@ pub unsafe extern "C" fn py_generator_new(
     item_kind: i64,
     sent_kind: i64,
     result_kind: i64,
-    is_coroutine: u8,
+    is_coroutine: i64,
 ) -> *mut PyGenerator {
     #[cfg(natrix_check)]
     LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6063,6 +6444,10 @@ pub unsafe extern "C" fn py_generator_new(
         running: 0,
     });
     this
+}
+
+unsafe fn generator_word(this: *const PyGenerator) -> &'static str {
+    ["generator", "coroutine", "async generator"][(*this).is_coroutine.min(IS_ASYNC) as usize]
 }
 
 /// Releases what a generator owns outside its body.
@@ -6100,7 +6485,7 @@ unsafe fn resume(this: *mut PyGenerator) -> bool {
 unsafe fn enter_generator(this: *mut PyGenerator, line: i64) -> bool {
     check_alive(this);
     if (*this).running != 0 {
-        let what = if (*this).is_coroutine != 0 { "coroutine" } else { "generator" };
+        let what = generator_word(this);
         return raise::<u8>(line, &format!("ValueError: {what} already executing")) != 0;
     }
     if (*this).has_value != 0 {
@@ -6178,7 +6563,7 @@ pub unsafe extern "C" fn py_generator_close(this: *mut PyGenerator, line: i64) {
     raise::<()>(0, "GeneratorExit");
     if resume(this) {
         drop_values(this);
-        let what = if (*this).is_coroutine != 0 { "coroutine" } else { "generator" };
+        let what = generator_word(this);
         return raise(line, &format!("RuntimeError: {what} ignored GeneratorExit"));
     }
     drop_values(this);
@@ -6215,23 +6600,15 @@ pub unsafe extern "C" fn py_generator_release(this: *mut PyGenerator) {
         return;
     }
     if (*this).state != FINISHED {
+        if close_later(this) {
+            return;
+        }
+        if (*this).is_coroutine == 1 && (*this).state == 0 {
+            never_awaited(this);
+        }
         (*this).refs = 1;
-        let shown = || {
-            let mut out = String::new();
-            value_repr(KIND_GENERATOR, this as u64, &mut out);
-            out
-        };
-        let mut postponed = false;
-        aside(shown, || {
-            py_generator_close(this, 0);
-            // Without any stack left, the body did not run at all.
-            postponed = (*this).state != FINISHED && !py_raised.is_null() && (*py_raised).class == find_class("RecursionError");
-            if postponed {
-                py_object_release(py_take_raised());
-            }
-        });
-        if postponed {
-            return (*POSTPONED.0.get()).push(this);
+        if !finish_generator(this) {
+            return;
         }
         (*this).refs -= 1;
         if (*this).refs > 0 {
@@ -6249,6 +6626,42 @@ pub unsafe extern "C" fn py_generator_release(this: *mut PyGenerator) {
         LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
     release_postponed();
+}
+
+/// Closes a generator that nobody uses any more, whose last reference the caller has.
+/// Returns false if that has to wait, and then also takes the reference.
+unsafe fn finish_generator(this: *mut PyGenerator) -> bool {
+    if (*this).state != FINISHED {
+        let shown = || {
+            let mut out = String::new();
+            value_repr(KIND_GENERATOR, this as u64, &mut out);
+            out
+        };
+        let mut postponed = false;
+        // What the body releases does not belong to what is being freed.
+        let waiting = std::mem::replace(&mut *WAITING.0.get(), Waiting { busy: false, objects: Vec::new() });
+        aside(shown, || {
+            py_generator_close(this, 0);
+            // Without any stack left, the body did not run at all.
+            postponed = (*this).state != FINISHED && !py_raised.is_null() && (*py_raised).class == find_class("RecursionError");
+            if postponed {
+                py_object_release(py_take_raised());
+            }
+        });
+        *WAITING.0.get() = waiting;
+        if postponed {
+            (*POSTPONED.0.get()).push(this);
+            return false;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+unsafe fn never_awaited(this: *const PyGenerator) {
+    flush();
+    let name = generator_description(this).split_once(" object ").map_or("", |(_, name)| name);
+    print_error(format!("RuntimeWarning: coroutine '{name}' was never awaited\n").as_bytes());
 }
 
 /// Generators that nobody uses any more, but that still have to be closed.
@@ -6278,12 +6691,14 @@ pub unsafe extern "C" fn py_generator_sent(this: *mut PyGenerator, optional: u8,
 #[no_mangle]
 pub unsafe extern "C" fn py_generator_failed(this: *mut PyGenerator) {
     (*this).state = FINISHED;
-    if is_subclass((*py_raised).class, find_class("StopIteration")) {
+    let class = (*py_raised).class;
+    let is_async = (*this).is_coroutine >= IS_ASYNC && is_subclass(class, find_class("StopAsyncIteration"));
+    if is_async || is_subclass(class, find_class("StopIteration")) {
         let raised = py_take_raised();
         let line = *attributes(raised).add(LINE) as i64;
         py_object_release(raised);
-        let what = if (*this).is_coroutine != 0 { "coroutine" } else { "generator" };
-        raise::<()>(line, &format!("RuntimeError: {what} raised StopIteration"));
+        let what = generator_word(this);
+        raise::<()>(line, &format!("RuntimeError: {what} raised Stop{}Iteration", if is_async { "Async" } else { "" }));
     }
 }
 
@@ -6334,8 +6749,27 @@ pub unsafe extern "C" fn py_generator_delegate(outer: *mut PyGenerator, inner: *
     more as u8
 }
 
-unsafe fn generator_type_name(this: *const PyGenerator) -> &'static str {
+/// How a generator is printed, without the address.
+unsafe fn generator_description(this: *const PyGenerator) -> &'static str {
     let description = text((*this).description);
+    description.split('\0').next().unwrap_or(description)
+}
+
+/// The places for variables that own something while a generator waits where it does,
+/// with their kinds. The compiler puts them behind the description, by state:
+/// `place:kind,place:kind;...`.
+unsafe fn owned_places(this: *const PyGenerator) -> Vec<(usize, i64)> {
+    if (*this).state == FINISHED || (*this).running != 0 {
+        return Vec::new();
+    }
+    let places = text((*this).description).split('\0').nth(1).unwrap_or("");
+    let places = places.split(';').nth((*this).state as usize).unwrap_or("");
+    let number = |text: &str| text.parse::<usize>().expect("the compiler writes numbers");
+    places.split(',').filter_map(|place| place.split_once(':')).map(|(place, kind)| (number(place), number(kind) as i64)).collect()
+}
+
+unsafe fn generator_type_name(this: *const PyGenerator) -> &'static str {
+    let description = generator_description(this);
     let name = description.split(' ').next().unwrap_or(description);
     name.rsplit('.').next().unwrap_or(name)
 }
@@ -6380,383 +6814,4 @@ unsafe fn view_repr(kind: i64, this: *const PyDict, out: &mut String) {
         }
     }
     out.push_str("])");
-}
-
-// ---- asyncio ----
-
-/// Something that a coroutine can wait for.
-#[repr(C)]
-pub struct PyTask {
-    refs: i64,
-    work: Work,
-    done: bool,
-    result: u64,
-    result_kind: i64,
-    /// Null unless the task has failed.
-    exception: *mut PyObject,
-    /// Whether anybody has asked for the exception.
-    retrieved: bool,
-    /// Tasks to go on with once this one is done. They are owned.
-    waiters: Vec<*mut PyTask>,
-}
-
-enum Work {
-    /// Null once it has ended.
-    Coroutine(*mut PyGenerator),
-    /// The seconds, until somebody waits for it.
-    Sleep(Option<f64>),
-    /// The tasks, which are owned, and the number of those not done yet.
-    Gather(Vec<*mut PyTask>, usize),
-}
-
-enum Event {
-    Step(*mut PyTask),
-    /// A `gather` learns that one of its tasks is done.
-    Gathered(*mut PyTask, *mut PyTask),
-    /// A `sleep` is over.
-    Awake(*mut PyTask),
-    /// The main coroutine is done.
-    Stop,
-}
-
-struct EventLoop {
-    ready: std::collections::VecDeque<Event>,
-    /// When to wake up which `sleep`, in order.
-    timers: Vec<(system::Instant, *mut PyTask)>,
-    /// The task whose coroutine runs right now. The queue has given it up, so
-    /// `run` owns it.
-    current: *mut PyTask,
-}
-
-static LOOP: Single<Option<EventLoop>> = Single(std::cell::UnsafeCell::new(None));
-
-/// The event loop, or a RuntimeError.
-unsafe fn event_loop(line: i64) -> Option<&'static mut EventLoop> {
-    let this = (*LOOP.0.get()).as_mut();
-    if this.is_none() {
-        raise::<()>(line, "RuntimeError: no running event loop");
-    }
-    this
-}
-
-unsafe fn new_task(work: Work, result_kind: i64) -> *mut PyTask {
-    #[cfg(natrix_check)]
-    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Box::into_raw(Box::new(PyTask {
-        refs: 1,
-        work,
-        done: false,
-        result: 0,
-        result_kind,
-        exception: std::ptr::null_mut(),
-        retrieved: false,
-        waiters: Vec::new(),
-    }))
-}
-
-unsafe fn retain_task(this: *mut PyTask) -> *mut PyTask {
-    check_alive(this);
-    (*this).refs += 1;
-    this
-}
-
-/// Adds an owner to a value.
-unsafe fn retain_value(kind: i64, value: u64) {
-    retain_values(kind, [&value]);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_task_release(this: *mut PyTask) {
-    if this.is_null() {
-        return;
-    }
-    check_alive(this);
-    (*this).refs -= 1;
-    if (*this).refs > 0 {
-        return;
-    }
-    if !(*this).exception.is_null() && !(*this).retrieved && matches!((*this).work, Work::Coroutine(_)) {
-        flush();
-        print_error(b"Task exception was never retrieved\n");
-        aside(|| "a task".to_string(), || {
-            report((*this).exception);
-        });
-    }
-    let waiters = std::mem::take(&mut (*this).waiters);
-    waiters.into_iter().for_each(|task| py_task_release(task));
-    match std::mem::replace(&mut (*this).work, Work::Sleep(None)) {
-        Work::Coroutine(coroutine) if !coroutine.is_null() => py_generator_release(coroutine),
-        Work::Gather(tasks, _) => tasks.into_iter().for_each(|task| py_task_release(task)),
-        _ => {}
-    }
-    py_object_release((*this).exception);
-    if (*this).done {
-        release_values((*this).result_kind, [&(*this).result]);
-    }
-    #[cfg(not(natrix_check))]
-    drop(Box::from_raw(this));
-    #[cfg(natrix_check)]
-    {
-        (*this).refs = DEAD;
-        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-unsafe fn task_repr(this: *const PyTask) -> String {
-    let state = if (*this).done { "finished" } else { "pending" };
-    let what = if let Work::Coroutine(_) = (*this).work { "Task" } else { "Future" };
-    format!("<{what} {state} at 0x{:016X}>", this as u64)
-}
-
-/// Ends a task. `result` and `exception` get a new owner.
-unsafe fn finish_task(this: *mut PyTask, result: u64, exception: *mut PyObject) {
-    ((*this).done, (*this).result, (*this).exception) = (true, result, exception);
-    let Some(events) = &mut *LOOP.0.get() else { return };
-    for waiter in std::mem::take(&mut (*this).waiters) {
-        events.ready.push_back(match (*waiter).work {
-            Work::Gather(..) => Event::Gathered(waiter, retain_task(this)),
-            _ => Event::Step(waiter),
-        });
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_task_done(this: *const PyTask) -> u8 {
-    check_alive(this);
-    (*this).done as u8
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_task_result(this: *mut PyTask, line: i64) -> u64 {
-    check_alive(this);
-    if !(*this).done {
-        return raise(line, "RuntimeError: InvalidStateError: Result is not set.");
-    }
-    if !(*this).exception.is_null() {
-        (*this).retrieved = true;
-        py_object_retain((*this).exception);
-        py_raise((*this).exception, line);
-        return 0;
-    }
-    retain_value((*this).result_kind, (*this).result);
-    (*this).result
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_task_await(_outer: *mut PyGenerator, this: *mut PyTask, line: i64) -> u8 {
-    check_alive(this);
-    if !py_raised.is_null() || (*this).done {
-        return 0;
-    }
-    let Some(events) = event_loop(line) else { return 0 };
-    if this == events.current {
-        return raise(line, "RuntimeError: Task cannot await on itself");
-    }
-    if let Work::Sleep(seconds) = &mut (*this).work {
-        if let Some(seconds) = seconds.take() {
-            if seconds.is_nan() {
-                return raise(line, "ValueError: Invalid delay: NaN (not a number)");
-            }
-            if seconds <= 0.0 {
-                // Lets everything else run once.
-                (*this).done = true;
-                events.ready.push_back(Event::Step(retain_task(events.current)));
-                return 1;
-            }
-            let seconds = std::time::Duration::from_secs_f64(seconds.min(1e9));
-            let when = system::Instant::now() + seconds;
-            let at = events.timers.partition_point(|(other, _)| *other <= when);
-            events.timers.insert(at, (when, retain_task(this)));
-        }
-    }
-    (*this).waiters.push(retain_task(events.current));
-    1
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_async_start(coroutine: *mut PyGenerator, line: i64) -> *mut PyTask {
-    let Some(events) = event_loop(line) else { return std::ptr::null_mut() };
-    check_alive(coroutine);
-    (*coroutine).refs += 1;
-    let task = new_task(Work::Coroutine(coroutine), (*coroutine).result_kind);
-    events.ready.push_back(Event::Step(retain_task(task)));
-    task
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_async_sleep(seconds: f64) -> *mut PyTask {
-    new_task(Work::Sleep(Some(seconds)), 4)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_async_gather(tasks: *const PyList, line: i64) -> *mut PyTask {
-    let Some(_) = event_loop(line) else { return std::ptr::null_mut() };
-    let tasks: Vec<*mut PyTask> = items(tasks).iter().map(|task| retain_task(*task as *mut PyTask)).collect();
-    let this = new_task(Work::Gather(tasks.clone(), tasks.len()), KIND_LIST);
-    if tasks.is_empty() {
-        finish_task(this, new_list(0, Vec::new()) as u64, std::ptr::null_mut());
-    }
-    let mut seen: Vec<*mut PyTask> = Vec::new();
-    for task in tasks {
-        if seen.contains(&task) {
-            // The same task twice is waited for once.
-            if let Work::Gather(_, left) = &mut (*this).work {
-                *left -= 1;
-            }
-            continue;
-        }
-        seen.push(task);
-        if (*task).done {
-            let events = (*LOOP.0.get()).as_mut().expect("checked above");
-            events.ready.push_back(Event::Gathered(retain_task(this), retain_task(task)));
-        } else {
-            (*task).waiters.push(retain_task(this));
-        }
-    }
-    this
-}
-
-unsafe fn gathered(this: *mut PyTask, task: *mut PyTask) {
-    if (*this).done {
-        // Another task has failed before, so nobody gets to see this one.
-        (*task).retrieved = true;
-        return;
-    }
-    if !(*task).exception.is_null() {
-        (*task).retrieved = true;
-        py_object_retain((*task).exception);
-        return finish_task(this, 0, (*task).exception);
-    }
-    let Work::Gather(tasks, left) = &mut (*this).work else { return };
-    *left -= 1;
-    if *left == 0 {
-        let kind = (*tasks[0]).result_kind;
-        let results: Vec<u64> = tasks.iter().map(|task| (**task).result).collect();
-        results.iter().for_each(|result| retain_value(kind, *result));
-        finish_task(this, new_list(kind, results) as u64, std::ptr::null_mut());
-    }
-}
-
-/// Ends a task that never will by itself, and those that wait for it. Tasks and
-/// what they wait for own each other, so nothing else would release them.
-unsafe fn abandon(this: *mut PyTask) {
-    if let Work::Coroutine(coroutine) = &mut (*this).work {
-        let coroutine = std::mem::replace(coroutine, std::ptr::null_mut());
-        if !coroutine.is_null() {
-            aside(|| "a task that was not done when asyncio.run() ended".to_string(), || py_generator_close(coroutine, 0));
-            py_generator_release(coroutine);
-        }
-    }
-    for waiter in std::mem::take(&mut (*this).waiters) {
-        abandon(waiter);
-        py_task_release(waiter);
-    }
-}
-
-/// Runs the coroutine of a task up to where it has to wait.
-unsafe fn step_task(this: *mut PyTask) {
-    let Work::Coroutine(coroutine) = (*this).work else { return };
-    if (*this).done || coroutine.is_null() {
-        return;
-    }
-    let more = if (*coroutine).state == FINISHED {
-        raise::<u8>(0, "RuntimeError: cannot reuse already awaited coroutine") != 0
-    } else {
-        enter_generator(coroutine, 0) && resume(coroutine)
-    };
-    if more {
-        return;
-    }
-    let exception = py_take_raised();
-    let result = if exception.is_null() { (*coroutine).value } else { 0 };
-    if exception.is_null() {
-        (*coroutine).has_value = 0;
-    }
-    (*this).work = Work::Coroutine(std::ptr::null_mut());
-    py_generator_release(coroutine);
-    finish_task(this, result, exception);
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn py_async_run(coroutine: *mut PyGenerator, line: i64) -> u64 {
-    if (*LOOP.0.get()).is_some() {
-        return raise(line, "RuntimeError: asyncio.run() cannot be called from a running event loop");
-    }
-    *LOOP.0.get() = Some(EventLoop { ready: Default::default(), timers: Vec::new(), current: std::ptr::null_mut() });
-    let events = || (*LOOP.0.get()).as_mut().expect("it was made above");
-    let main = py_async_start(coroutine, line);
-    let (mut stopping, mut told) = (false, false);
-    while !stopping {
-        if events().ready.is_empty() {
-            let Some((when, _)) = events().timers.first() else {
-                // Every task waits for another one.
-                raise::<()>(line, "RuntimeError: all tasks are waiting for each other");
-                break;
-            };
-            let now = system::Instant::now();
-            if *when > now {
-                flush();
-                system::sleep(*when - now);
-            }
-        }
-        let now = system::Instant::now();
-        let due = events().timers.partition_point(|(when, _)| *when <= now);
-        for (_, task) in events().timers.drain(..due).collect::<Vec<_>>() {
-            events().ready.push_back(Event::Awake(task));
-        }
-        // What is added meanwhile waits for the next round.
-        for _ in 0..events().ready.len() {
-            match events().ready.pop_front().expect("counted") {
-                Event::Step(task) => {
-                    events().current = task;
-                    step_task(task);
-                    events().current = std::ptr::null_mut();
-                    if (*main).done && !told {
-                        told = true;
-                        events().ready.push_back(Event::Stop);
-                    }
-                    py_task_release(task);
-                }
-                Event::Gathered(gather, task) => {
-                    gathered(gather, task);
-                    py_task_release(task);
-                    py_task_release(gather);
-                }
-                Event::Awake(task) => {
-                    finish_task(task, 0, std::ptr::null_mut());
-                    py_task_release(task);
-                }
-                Event::Stop => stopping = true,
-            }
-        }
-    }
-    // Whatever has not ended by now never will. Closing it can run code that
-    // tries to start more, which fails without an event loop.
-    let left = (*LOOP.0.get()).take().expect("only taken here");
-    for event in left.ready {
-        match event {
-            Event::Step(task) | Event::Awake(task) => {
-                abandon(task);
-                py_task_release(task);
-            }
-            Event::Gathered(gather, task) => {
-                abandon(gather);
-                py_task_release(task);
-                py_task_release(gather);
-            }
-            Event::Stop => {}
-        }
-    }
-    for (_, task) in left.timers {
-        abandon(task);
-        py_task_release(task);
-    }
-    let result = if (*main).done {
-        py_task_result(main, line)
-    } else {
-        abandon(main);
-        0
-    };
-    py_task_release(main);
-    result
 }

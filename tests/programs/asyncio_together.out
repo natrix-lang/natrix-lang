@@ -1,0 +1,14 @@
+[(True, True, 4), (True, True, 4), (True, True, 4)] {1: 'a', 2.5: 'half', Decimal('2'): 'bc', Decimal('3'): 'def'}
+half True False True True False
+rows 0 [1]
+rows 1 [2]
+True True
+True
+rows closed
+TimeoutError
+['a', 'bc', 'def', 'managed', 'managed', 'managed', 'q0', 'q1', 'q2', 'rows']
+True True 1 True
+[1, [2, [3]]] True True True
+inner closed
+['inner', 'done']
+inner

@@ -71,6 +71,7 @@ impl<'a> Analyzer<'a> {
         let description = match kind {
             FunctionKind::Plain => String::new(),
             FunctionKind::Async => format!("coroutine object {}", self.qualified(key)),
+            FunctionKind::AsyncGenerator => format!("async_generator object {}", self.qualified(key)),
             FunctionKind::Generator if self.functions[key].pos.in_library() && self.is_itertools(key) => {
                 // `_product_2` is a part of `product`.
                 let name = label(key);
@@ -98,7 +99,7 @@ impl<'a> Analyzer<'a> {
     /// The type of what `return` returns in an instance.
     pub(super) fn result_type(&self, instance: usize) -> Type {
         match (self.function_kind(instance), self.instances[instance].ret) {
-            (FunctionKind::Generator, Type::Iterator(steps)) => steps.result,
+            (FunctionKind::Generator | FunctionKind::AsyncGenerator, Type::Iterator(steps)) => steps.result,
             (FunctionKind::Async, Type::Coroutine(result)) => *result,
             (_, ret) => ret,
         }
@@ -110,6 +111,7 @@ impl<'a> Analyzer<'a> {
             FunctionKind::Plain => result,
             FunctionKind::Generator => Type::iterator(Type::Unknown, Type::Unknown, result),
             FunctionKind::Async => Type::coroutine(result),
+            FunctionKind::AsyncGenerator => Type::async_iterator(Type::Unknown, Type::Unknown),
         }
     }
 
@@ -146,7 +148,7 @@ impl<'a> Analyzer<'a> {
 
     fn steps(&self, cx: &Context, pos: Pos) -> Result<Steps> {
         match self.instances[cx.instance].ret {
-            Type::Iterator(steps) if self.function_kind(cx.instance) == FunctionKind::Generator => Ok(*steps),
+            Type::Iterator(steps) if self.function_kind(cx.instance) != FunctionKind::Plain => Ok(*steps),
             _ => err(pos, "'yield' is not supported here"),
         }
     }
@@ -196,8 +198,22 @@ impl<'a> Analyzer<'a> {
     }
 
     pub(super) fn await_value(&mut self, cx: &mut Context, value: &ast::Expr, pos: Pos) -> Result<Expr> {
-        let mut value = self.expr(cx, value)?;
+        let value = self.expr(cx, value)?;
+        self.wait_for(cx, value, pos)
+    }
+
+    /// `await` for a value that has a type already.
+    pub(super) fn wait_for(&mut self, cx: &mut Context, mut value: Expr, pos: Pos) -> Result<Expr> {
         self.soften(&mut value);
+        if let Type::Optional(inner @ (Type::Coroutine(_) | Type::Task(_))) = value.ty {
+            let message = "TypeError: object NoneType can't be used in 'await' expression".to_string();
+            value = Expr { kind: ExprKind::Unwrap { value: Box::new(value), message }, ty: *inner, pos };
+        }
+        if let Type::Class(class) = value.ty {
+            if self.has_method(class, "__await__") {
+                value = self.invoke(cx, value, "__await__", Given::plain(Vec::new()), 0, pos)?;
+            }
+        }
         let ty = match value.ty {
             Type::Coroutine(result) | Type::Task(result) => self.known_result(*result),
             Type::Unknown => Type::Unknown,
@@ -235,12 +251,19 @@ impl<'a> Analyzer<'a> {
                 };
                 self.refine(cx, value, whole);
             }
-            ExprKind::Async { operation, arg } => {
+            ExprKind::Async { operation, arg, .. } => {
                 let whole = match (operation, ty) {
                     (AsyncOp::Run, _) => Type::coroutine(ty),
-                    (AsyncOp::CreateTask, Type::Task(result)) => Type::coroutine(*result),
-                    (AsyncOp::Gather, Type::Task(results)) => Type::task(results.item()).list(),
+                    (AsyncOp::Start, Type::Task(result)) => Type::coroutine(*result),
+                    // Nothing else gives it a type.
+                    (AsyncOp::Future, _) => return,
+                    // The items have been refined to what the list holds.
+                    (AsyncOp::Gather, Type::Task(Type::List(item))) => match arg.ty {
+                        Type::List(Type::Task(Type::None)) => return,
+                        _ => Type::task(**item).list(),
+                    },
                     (AsyncOp::Result, _) => Type::task(ty),
+                    (AsyncOp::Next | AsyncOp::Send | AsyncOp::Throw, _) => Type::yields(ty),
                     _ => return,
                 };
                 self.refine(cx, arg, whole);
@@ -363,7 +386,7 @@ impl<'a> Analyzer<'a> {
         };
         let item = || ast::Expr { kind: ast::ExprKind::Name(".item".into()), pos };
         let clause = ast::Clause { target: item(), iterable, conditions: Vec::new() };
-        let call = call_generator(name, item(), vec![clause], args, pos);
+        let call = call_generator(name, item(), vec![clause], args, false, pos);
         let ast::ExprKind::CallValue { callee, args, keywords } = call.kind else { unreachable!("made above") };
         let ast::ExprKind::Lambda(def) = callee.kind else { unreachable!("made above") };
         let key = scopes::nested_key(name, pos);
@@ -413,6 +436,19 @@ impl<'a> Analyzer<'a> {
                 }
                 self.next(cx, iterator, default, pos).map(Some)
             }
+            ("aiter", [arg]) if keywords.is_empty() => {
+                let object = Box::new(self.expr(cx, arg)?);
+                self.method_on(cx, object, "__aiter__", &[], &[], pos).map(Some)
+            }
+            ("anext", [arg]) if keywords.is_empty() => {
+                let object = Box::new(self.expr(cx, arg)?);
+                self.method_on(cx, object, "__anext__", &[], &[], pos).map(Some)
+            }
+            ("anext", [arg, _]) if keywords.is_empty() => {
+                let object = self.expr(cx, arg)?;
+                self.call_library(cx, &format!("_async_next_or{MODULE_MARK}_builtins"), vec![object], &args[1..], &[], pos).map(Some)
+            }
+            ("aiter" | "anext", _) => err(pos, format!("{name}() got the wrong number of arguments")),
             ("iter", _) => err(pos, "iter() takes exactly one argument here"),
             ("next", _) => err(pos, "next() takes an iterator and an optional default"),
             _ => Ok(None),
@@ -421,6 +457,7 @@ impl<'a> Analyzer<'a> {
 
     fn next(&mut self, cx: &mut Context, mut iterator: Expr, default: Option<Expr>, pos: Pos) -> Result<Expr> {
         let mut ty = match iterator.ty {
+            Type::Iterator(steps) if steps.waits => return err(iterator.pos, "next() needs an iterator, not an asynchronous generator; use 'await anext(...)'"),
             Type::Iterator(steps) => steps.item,
             Type::Unknown => return Ok(unknown(pos)),
             ty => return err(iterator.pos, format!("next() needs an iterator, not {ty}; use iter() to get one")),
@@ -459,6 +496,26 @@ impl<'a> Analyzer<'a> {
         pos: Pos,
     ) -> Result<Expr> {
         let ty = object.ty;
+        if let Type::Task(_) = ty {
+            let function = format!("_task_{name}{MODULE_MARK}asyncio");
+            if name == "__await__" && args.is_empty() {
+                return Ok(*object);
+            }
+            if !self.functions.contains_key(&function) {
+                return err(pos, format!("a task has no method '{name}' here"));
+            }
+            return self.call_library(cx, &function, vec![*object], args, keywords, pos);
+        }
+        if ty.is_async_iterator() && name != "__aiter__" {
+            let function = match name {
+                "__anext__" => "_async_next",
+                "asend" => "_async_send",
+                "athrow" => "_async_throw",
+                "aclose" => "_async_close",
+                _ => return err(pos, format!("an asynchronous generator has no method '{name}'")),
+            };
+            return self.call_library(cx, &format!("{function}{MODULE_MARK}_builtins"), vec![*object], args, keywords, pos);
+        }
         if !keywords.is_empty() {
             return err(pos, format!("'{name}' takes no keyword arguments here"));
         }
@@ -492,114 +549,170 @@ impl<'a> Analyzer<'a> {
                 };
                 Expr { kind: ExprKind::Throw { iterator: object, exception: Box::new(exception) }, ty: steps.item, pos }
             }
-            (Type::Task(_), "done", []) => {
-                Expr { kind: ExprKind::Async { operation: AsyncOp::Done, arg: object }, ty: Type::Bool, pos }
-            }
-            (Type::Task(result), "result", []) => {
-                let ty = self.known_result(*result);
-                Expr { kind: ExprKind::Async { operation: AsyncOp::Result, arg: object }, ty, pos }
-            }
+            (Type::Iterator(_), "__aiter__", []) | (Type::Coroutine(_), "__await__", []) => *object,
             _ => return err(pos, format!("method '{name}' of {ty} with {} argument(s) is not supported yet", args.len())),
         })
     }
 
     // ---- asyncio ----
 
-    /// Types a call of a function of `asyncio`, such as `run`.
-    pub(super) fn asyncio_call(
-        &mut self,
-        cx: &mut Context,
-        name: &str,
-        args: &[ast::Expr],
-        keywords: &[(String, ast::Expr)],
-        pos: Pos,
-    ) -> Result<Expr> {
-        check_asyncio_name(name, pos)?;
-        if let Some((option, _)) = keywords.first() {
-            return err(pos, format!("asyncio.{name}() has no option '{option}' here"));
+    /// Types something that the library calls as `__async_...`, if the type of the result
+    /// depends on the arguments.
+    pub(super) fn async_operation(&mut self, cx: &mut Context, name: &str, args: &mut Vec<Expr>, pos: Pos) -> Result<Option<Expr>> {
+        let operation = match name {
+            "async_run" => AsyncOp::Run,
+            "async_start" => AsyncOp::Start,
+            "async_hidden" => AsyncOp::Hidden,
+            "async_future" => AsyncOp::Future,
+            "async_gather" | "async_gather_tuple" | "async_gather_all" | "async_gather_all_tuple" => AsyncOp::Gather,
+            "async_finish" => AsyncOp::Finish,
+            "async_result" => AsyncOp::Result,
+            "async_next" => AsyncOp::Next,
+            "async_send" => AsyncOp::Send,
+            "async_throw" => AsyncOp::Throw,
+            "async_close" => AsyncOp::Close,
+            // Makes a task of a coroutine, and leaves others as they are.
+            "async_ensure" => {
+                let value = args.remove(0);
+                return self.ensure_task(value).map(Some);
+            }
+            _ => return Ok(None),
+        };
+        let mut args = std::mem::take(args).into_iter();
+        let mut arg = args.next().unwrap_or(Expr { kind: ExprKind::Int(0), ty: Type::Int, pos });
+        let mut other = args.next();
+        self.soften(&mut arg);
+        if arg.ty == Type::Unknown {
+            return Ok(Some(unknown(pos)));
         }
-        let wrap = |operation, arg, ty| Expr { kind: ExprKind::Async { operation, arg: Box::new(arg) }, ty, pos };
-        Ok(match (name, args) {
-            ("run" | "create_task", [coroutine]) => {
-                let mut coroutine = self.expr(cx, coroutine)?;
-                self.soften(&mut coroutine);
-                match coroutine.ty {
-                    Type::Unknown => unknown(pos),
-                    Type::Coroutine(result) if name == "run" => {
-                        let ty = self.known_result(*result);
-                        wrap(AsyncOp::Run, coroutine, ty)
-                    }
-                    Type::Coroutine(result) => wrap(AsyncOp::CreateTask, coroutine, Type::Task(result)),
-                    ty => return err(pos, format!("asyncio.{name}() needs a coroutine, not {ty}")),
-                }
+        let ty = match (operation, arg.ty) {
+            (AsyncOp::Run, Type::Coroutine(result)) | (AsyncOp::Result, Type::Task(result)) => self.known_result(*result),
+            (AsyncOp::Start, Type::Coroutine(result)) => Type::Task(result),
+            (AsyncOp::Hidden, Type::Coroutine(_)) => Type::task(Type::None),
+            (AsyncOp::Future, _) => Type::task(Type::Unknown),
+            (AsyncOp::Gather, _) => {
+                let gathered = self.gathered(cx, arg, name.ends_with("_tuple"), name.contains("_all"), pos)?;
+                let Some((tasks, ty)) = gathered else { return Ok(Some(unknown(pos))) };
+                arg = tasks;
+                ty
             }
-            ("sleep", [seconds]) => {
-                let mut seconds = self.expr(cx, seconds)?;
-                self.soften(&mut seconds);
-                if !seconds.ty.is_numeric() && seconds.ty != Type::Unknown {
-                    return err(seconds.pos, format!("asyncio.sleep() needs a number, not {}", seconds.ty));
-                }
-                let at = seconds.pos;
-                let kind = ExprKind::Builtin { builtin: Builtin::Float, arg: Box::new(seconds) };
-                wrap(AsyncOp::Sleep, Expr { kind, ty: Type::Float, pos: at }, Type::task(Type::None))
+            (AsyncOp::Finish, Type::Task(result)) => {
+                let value = other.as_mut().expect("the library gives it");
+                let Some(merged) = result.mix(value.ty) else {
+                    return err(pos, format!("the result of this future is {} here, but {result} elsewhere", value.ty));
+                };
+                self.refine(cx, &mut arg, Type::task(merged));
+                let Type::Task(result) = arg.ty else { unreachable!("refining keeps the form") };
+                self.refine(cx, value, *result);
+                Type::None
             }
-            ("gather", _) => {
-                let tasks = self.tasks(cx, args, pos)?;
-                match tasks.ty.item() {
-                    Type::Task(result) => {
-                        let ty = Type::task(result.list());
-                        wrap(AsyncOp::Gather, tasks, ty)
-                    }
-                    _ => unknown(pos),
-                }
+            (AsyncOp::Next | AsyncOp::Throw, Type::Iterator(steps)) if steps.waits => steps.item,
+            (AsyncOp::Send, Type::Iterator(steps)) if steps.waits => {
+                let value = other.as_mut().expect("the library gives it");
+                let Some(sent) = steps.sent.mix(value.ty) else {
+                    return err(pos, format!("{} is sent here, but {} elsewhere", value.ty, steps.sent));
+                };
+                self.refine(cx, &mut arg, Type::async_iterator(Type::Unknown, sent.or_none()));
+                let Type::Iterator(steps) = arg.ty else { unreachable!("refining keeps the form") };
+                self.refine(cx, value, steps.sent);
+                steps.item
             }
-            _ => return err(pos, format!("asyncio.{name}() with {} argument(s) is not supported yet", args.len())),
+            (AsyncOp::Close, Type::Iterator(steps)) if steps.waits => Type::None,
+            (AsyncOp::Result | AsyncOp::Finish, ty) => return err(pos, format!("this needs a task or future, not {ty}")),
+            (_, ty) => return err(pos, format!("a coroutine was expected, not {ty}")),
+        };
+        Ok(Some(Expr { kind: ExprKind::Async { operation, arg: Box::new(arg), other: other.map(Box::new) }, ty, pos }))
+    }
+
+    /// The task for something that one can wait for.
+    fn ensure_task(&self, value: Expr) -> Result<Expr> {
+        let (pos, ty) = (value.pos, value.ty);
+        Ok(match ty {
+            Type::Coroutine(result) => {
+                let kind = ExprKind::Async { operation: AsyncOp::Start, arg: Box::new(value), other: None };
+                Expr { kind, ty: Type::Task(result), pos }
+            }
+            Type::Task(_) | Type::Unknown => value,
+            ty => return err(pos, format!("a coroutine, task or future was expected, not {ty}")),
         })
     }
 
-    /// The type of the task that something awaitable gets.
-    fn task_type(&self, value: &Expr) -> Result<Type> {
-        match value.ty {
-            Type::Coroutine(result) => Ok(Type::Task(result)),
-            Type::Task(_) | Type::Unknown => Ok(value.ty),
-            ty => err(value.pos, format!("asyncio.gather() needs coroutines and tasks, not {ty}")),
-        }
-    }
-
-    /// Starts all coroutines among the arguments of `gather`.
-    fn tasks(&mut self, cx: &mut Context, args: &[ast::Expr], pos: Pos) -> Result<Expr> {
-        let start = |value: Expr, ty| match value.ty {
-            Type::Coroutine(_) => {
-                let pos = value.pos;
-                Expr { kind: ExprKind::Async { operation: AsyncOp::CreateTask, arg: Box::new(value) }, ty, pos }
-            }
-            _ => value,
+    /// The list of tasks for a tuple of what was given to `gather`, and the type of the
+    /// task that waits for them.
+    fn gathered(&mut self, cx: &mut Context, all: Expr, as_tuple: bool, with_errors: bool, pos: Pos) -> Result<Option<(Expr, Type)>> {
+        let error = Type::Class(self.builtin_class("BaseException"));
+        let whole = |ty: Type| if with_errors { ty.mix(error).unwrap_or(ty) } else { ty };
+        let result = |ty: Type| match ty {
+            Type::Coroutine(result) | Type::Task(result) => Ok(Some(*result)),
+            Type::Unknown => Ok(None),
+            ty => err(pos, format!("gather() needs coroutines, tasks and futures, not {ty}")),
         };
-        if let [ast::Expr { kind: ast::ExprKind::Starred(list), .. }] = args {
-            let list = self.sequence(cx, list)?;
-            if list.ty == Type::Unknown {
-                return Ok(list);
+        let items = match all.ty {
+            Type::Tuple(items) => items,
+            Type::Row(item) => {
+                if *item == Type::Unknown {
+                    return Ok(None);
+                }
+                let list = self.tuple_to_list(cx, all)?;
+                let (clause, item) = self.each(cx, Iterable::Sequence(list), *item, pos)?;
+                let Some(ty) = result(item.ty)? else { return Ok(None) };
+                let task = self.ensure_task(item)?;
+                let list = Expr { ty: task.ty.list(), pos, kind: ExprKind::Comprehension { element: Box::new(task), value: None, clauses: vec![clause] } };
+                return Ok(Some((list, Type::task(whole(ty).list()))));
             }
-            let ty = list.ty.item();
-            let (clause, item) = self.each(cx, Iterable::Sequence(list), ty, pos)?;
-            let ty = self.task_type(&item)?;
-            let element = Box::new(start(item, ty));
-            return Ok(Expr { kind: ExprKind::Comprehension { element, value: None, clauses: vec![clause] }, ty: ty.list(), pos });
+            ty => return err(pos, format!("gather() needs coroutines, tasks and futures, not {ty}")),
+        };
+        // It is the parameter of a function in the library.
+        let ExprKind::Load { var, name, .. } = all.kind else { unreachable!("the library passes a variable") };
+        let mut merged = Type::Unknown;
+        let mut types = Vec::new();
+        for item in items {
+            let Some(ty) = result(*item)? else { return Ok(None) };
+            merged = match merged.mix(ty) {
+                Some(merged) => merged,
+                None if as_tuple => merged,
+                None => return err(pos, format!("the results of gather() are {merged} and {ty}, which one list cannot hold; unpack them at once instead")),
+            };
+            types.push(ty);
         }
         let mut tasks = Vec::new();
-        let mut ty = Type::Unknown;
-        for arg in args {
-            let value = self.expr(cx, arg)?;
-            let task = self.task_type(&value)?;
-            let Some(merged) = ty.mix(task) else {
-                return err(arg.pos, "the results of asyncio.gather() must have the same type; await tasks one by one instead");
-            };
-            ty = merged;
-            tasks.push(start(value, task));
+        for (index, ty) in types.iter_mut().enumerate() {
+            let mut item = Expr { kind: ExprKind::TupleItem { base: Box::new(Expr { kind: ExprKind::Load { var, name: name.clone(), checked: false }, ty: all.ty, pos }), index }, ty: items[index], pos };
+            if !as_tuple {
+                // Lists in them have to hold what the lists of the others do.
+                let wanted = merged.members().into_iter().find(|member| member.is_like(ty.some())).unwrap_or(merged);
+                let whole = if let Type::Task(_) = item.ty { Type::task(wanted) } else { Type::coroutine(wanted) };
+                self.refine(cx, &mut item, whole);
+                *ty = result(item.ty)?.expect("it was known before");
+                let fits = |a: Type, b: Type| a == b || a == Type::None || b.members().contains(&a.some());
+                if self.strict && !fits(*ty, merged) {
+                    return err(pos, format!("the results of gather() are {ty} and {merged}, which one list cannot hold; unpack them at once instead"));
+                }
+            }
+            // The list does not need to know the results.
+            let mut task = self.ensure_task(item)?;
+            if let ExprKind::Async { .. } = task.kind {
+                task.ty = Type::task(Type::None);
+            } else {
+                task = self.native(cx, "async_same", vec![task], pos)?;
+            }
+            tasks.push(task);
         }
-        for task in &mut tasks {
-            self.refine(cx, task, ty);
-        }
-        Ok(Expr { kind: ExprKind::List(tasks), ty: ty.list(), pos })
+        let ty = if as_tuple { Type::tuple(types.into_iter().map(whole).collect()) } else { whole(merged).list() };
+        let list = Expr { kind: ExprKind::List(tasks), ty: Type::task(Type::None).list(), pos };
+        Ok(Some((list, Type::task(ty))))
+    }
+
+    /// Calls a function of a library module that is always there, or is there if there are
+    /// tasks.
+    fn call_library(&mut self, cx: &mut Context, function: &str, mut values: Vec<Expr>, args: &[ast::Expr], keywords: &[(String, ast::Expr)], pos: Pos) -> Result<Expr> {
+        let Some(mut given) = self.given(cx, args, keywords)? else { return Ok(unknown(pos)) };
+        let count = values.len();
+        values.append(&mut given.values);
+        given.values = values;
+        given.positional.iter_mut().for_each(|at| *at += count);
+        given.named.iter_mut().for_each(|(_, at)| *at += count);
+        given.positional.splice(0..0, 0..count);
+        self.call_directly(cx, function, None, Some(given), pos)
     }
 }

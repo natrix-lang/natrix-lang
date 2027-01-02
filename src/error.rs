@@ -50,10 +50,6 @@ pub const MEMORYVIEW: &str = "memoryview¦_bytearray";
 /// The class of `range(...)` as a value, from `src/library/_range.py`.
 pub const RANGE: &str = "_Range¦_range";
 
-/// The ending of the functions of `asyncio`, which are builtins of the compiler.
-/// No file can have this name.
-pub const ASYNCIO: &str = "¦/asyncio";
-
 /// Between the name of a function or class and its number, if something else in the same
 /// scope has that name too, or if the definition is in a block. It counts as a letter,
 /// because names also get into code that is parsed.
@@ -106,6 +102,8 @@ pub fn with_module(name: &str) -> String {
         "__main__" => format!("{outer}{inner}"),
         // Python defines this one in Python, in contrast to the files.
         "_io" if outer == "UnsupportedOperation" => format!("io{MODULE_MARK}{outer}"),
+        "asyncio" if outer.starts_with("Queue") && outer.len() > 5 => format!("asyncio.queues{MODULE_MARK}{outer}"),
+        "asyncio" if outer.ends_with("Error") => format!("asyncio.exceptions{MODULE_MARK}{outer}"),
         module => format!("{}{MODULE_MARK}{outer}{inner}", module.replace('/', ".")),
     }
 }

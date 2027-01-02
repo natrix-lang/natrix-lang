@@ -1,0 +1,42 @@
+True 1
+1
+True None
+second
+gone True
+--
+no callback
+2 ['x', 'y'] A(x) None True
+1 [('y', A(y))] none
+KeyError 'x'
+y A(y)
+0 {}
+2 one two False True
+1 [2] ['two']
+2 True ['o1', 'o2']
+1 ['o2']
+True
+bye f1 5
+False None
+bye f2 0
+False
+True True True
+drop tree
+tree del 1
+tree del 1
+tree del 0
+dropped
+True
+gone True
+True
+None
+update 1
+update 2
+dead observer
+update 2
+cannot create weak reference to 'int' object
+cannot create weak reference to 'list' object
+True True 1
+True 1
+end
+bye at exit 4 0
+bye at exit 3 0

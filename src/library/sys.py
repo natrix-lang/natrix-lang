@@ -107,3 +107,71 @@ def intern(string, /):
 
 def is_finalizing():
     return False
+
+
+# Where CPython looks for modules. Here they are part of the program, so changes have no effect.
+path = [__main_folder__]
+
+
+class _Modules:
+    # What is always there
+    _ALWAYS = ("__main__", "abc", "builtins", "codecs", "encodings", "io", "os", "site", "stat", "sys", "time", "zipimport")
+
+    def __contains__(self, name):
+        return name in self._ALWAYS or name in __module_names__
+
+
+modules = _Modules()
+
+
+def _dict_size(count, item):
+    size = 8
+    while size * 2 // 3 < count:
+        size *= 2
+    index = 1 if size < 256 else 2 if size < 65536 else 4
+    return 96 + size * index + size * 2 // 3 * item
+
+
+def _set_size(count):
+    size = 8
+    for n in range(5, count + 1):
+        if n * 5 >= (size - 1) * 3:
+            wanted = n * 2 if n > 50000 else n * 4
+            while size <= wanted:
+                size *= 2
+    return 216 if size == 8 else 216 + size * 16
+
+
+# What CPython 3.13 needs on 64-bit systems. A list can have room for more items there,
+# which depends on how it was made.
+def getsizeof(object, default=None, /):
+    if object is None:
+        return 16
+    elif isinstance(object, int):
+        return 24 + 4 * max((int(object).bit_length() + 29) // 30, 1)
+    elif isinstance(object, float):
+        return 24
+    elif isinstance(object, complex):
+        return 32
+    elif isinstance(object, str):
+        if object.isascii():
+            return 41 + len(object)
+        highest = ord(max(object))
+        return 57 + len(object) if highest < 256 else 58 + 2 * len(object) if highest < 65536 else 60 + 4 * len(object)
+    elif isinstance(object, bytes):
+        return 33 + len(object)
+    elif isinstance(object, tuple):
+        return 40 + 8 * len(object)
+    elif isinstance(object, list):
+        count = len(object)
+        return 56 + 8 * (count if count < 3 else count + count % 2)
+    elif isinstance(object, dict):
+        if not object:
+            return 64
+        return _dict_size(len(object), 16 if all([isinstance(key, str) for key in object]) else 24)
+    elif isinstance(object, (set, frozenset)):
+        return _set_size(len(object))
+    elif isinstance(object, range):
+        return 48
+    else:
+        return 48

@@ -4,7 +4,7 @@
 
 use natrix_lang::driver::{build_files, compile_files, compile_to_ir, TempDir};
 use natrix_lang::modules::Sources;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::process::{Command, Stdio};
 
 /// Compiles and runs a program; returns stdout, stderr and the exit code.
@@ -33,7 +33,19 @@ fn run_with_arguments(sources: &mut Sources, arguments: &[&str], input: &str, ch
     });
     let mut child = Command::new(&program);
     child.current_dir(&dir.0).args(arguments);
-    let mut child = child.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    child.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    // On Linux, a program cannot start while any process can write to its file. One that
+    // another test starts right now has that file for a moment too, until it is running.
+    let mut tries = 0;
+    let mut child = loop {
+        match child.spawn() {
+            Err(error) if error.kind() == ErrorKind::ExecutableFileBusy && tries < 500 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            result => break result.unwrap(),
+        }
+    };
     // Small enough for the pipe. A program that stops early need not read it.
     let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
     let output = child.wait_with_output().unwrap();
@@ -84,12 +96,26 @@ macro_rules! programs {
 }
 // One name per line, in alphabetical order, so that branches seldom conflict.
 programs!(
+    accessor_decorators,
     arguments,
     arithmetic,
     asking_attributes,
     asking_types,
+    assert_logs,
     assignment,
     async_await,
+    async_cancelling,
+    async_classes,
+    async_gather,
+    async_generators,
+    async_groups,
+    async_iteration,
+    async_managers,
+    async_pools,
+    async_queues,
+    async_waiting,
+    asyncio_circles,
+    asyncio_together,
     attribute_hooks,
     base64_module,
     big_containers,
@@ -108,6 +134,7 @@ programs!(
     bytes,
     bytes_join_none,
     bytes_percent,
+    bytes_slices,
     captured_defaults,
     captured_deletion,
     chain_map_counters,
@@ -155,6 +182,7 @@ programs!(
     decorators,
     default_dicts,
     definitions_in_blocks,
+    deleted_defaults,
     deleted_variables,
     deleted_variables_more,
     deques,
@@ -171,12 +199,14 @@ programs!(
     encodings,
     enum_values,
     enums,
+    equality_of_kinds,
     everything,
     exception_arguments,
     exception_attributes,
     exception_files,
     exception_flow,
     exceptions,
+    exit_class,
     failing_functions,
     failing_methods,
     failure_points,
@@ -188,6 +218,14 @@ programs!(
     file_objects,
     files,
     filled_containers,
+    finalizer_circles,
+    finalizer_errors,
+    finalizer_exit,
+    finalizer_loops,
+    finalizer_methods,
+    finalizer_places,
+    finalizer_variables,
+    finalizers,
     float_methods,
     folders_and_hashes,
     format_at_run_time,
@@ -202,11 +240,15 @@ programs!(
     functools_abc,
     functools_cache,
     functools_more,
+    gc_module,
     generator_edges,
     generator_exceptions,
     generator_modules,
     generators,
+    getattribute,
+    hash_sizes,
     hashlib_module,
+    hashlib_more,
     heapq_module,
     higher_order,
     import_choices,
@@ -219,6 +261,7 @@ programs!(
     isinstance_branches,
     isinstance_types,
     isinstance_values,
+    iter_results,
     iterator_values,
     iterators,
     itertools_module,
@@ -228,16 +271,20 @@ programs!(
     json_dumps,
     json_errors,
     json_files,
+    json_hooks,
     json_kinds,
     json_loads,
+    json_or_ordered,
     json_totals,
     lazy_arguments,
     library_together,
     linked,
     lists,
+    local_class_variables,
     local_classes,
     local_classes_more,
     logic,
+    made_dataclasses,
     many_attributes,
     match_classes,
     match_effects,
@@ -247,7 +294,9 @@ programs!(
     math_floats,
     math_module,
     members,
+    metaclasses,
     methods,
+    missing_function_attributes,
     missing_keys,
     missing_keys_late,
     missing_keys_mixed,
@@ -268,12 +317,20 @@ programs!(
     mixed_trees,
     mixed_types,
     mixed_updates,
+    module_names,
     more_builtins,
     named_tuples,
     nested_classes,
+    nested_deep,
+    nested_grows,
+    nested_without_end,
+    never_filled,
+    none_comparisons,
+    normal_dist,
     not_implemented,
     not_implemented_operators,
     number_extras,
+    number_keys,
     number_texts,
     object_creation,
     object_dict,
@@ -285,6 +342,7 @@ programs!(
     optional_functions,
     optional_generators,
     outside_attributes,
+    own_time_zones,
     ownership,
     pathlib_module,
     pprint_module,
@@ -298,6 +356,7 @@ programs!(
     random_module,
     random_ranges,
     range_values,
+    rare_numbers,
     regex,
     regex_patterns,
     regex_templates,
@@ -313,16 +372,23 @@ programs!(
     slice_targets,
     small_modules,
     sort_kinds,
+    special_numbers,
     statistics_module,
     streams,
+    string_formatter,
     string_module,
     strings,
     struct_module,
+    subclass_attributes,
+    sums_of_kinds,
+    super_values,
+    sys_more,
     system_names,
     text,
     text_format,
     text_methods,
     textwrap_module,
+    time_tuples,
     together,
     together_errors,
     together_tuples,
@@ -338,6 +404,7 @@ programs!(
     type_parameters,
     type_variables,
     typed_dicts,
+    unequal_chains,
     unpacked_arguments,
     unpacked_both,
     unpacked_builtins,
@@ -345,12 +412,19 @@ programs!(
     unpacked_options,
     unpacked_print_options,
     unpacked_ranges,
+    unpacked_rows,
     unpacked_values,
     unpacking,
     unrelated_equality,
+    user_collections,
+    user_dict_alone,
+    vars_order,
+    weak_containers,
+    weak_references,
     wrapped_functions,
     wrong_argument_counts,
     zip_and_unpack,
+    zone_files,
 );
 
 /// A traceback as one line, like in programs without `try`: with the last line of the
@@ -436,7 +510,7 @@ runtime_errors! {
     unhandled_in_generator: "def f():\n  yield 1\n  yield 1 // 0\nfor x in f(): pass" => "line 4: ZeroDivisionError: integer division or modulo by zero";
     nothing_sent: "def f():\n  x = yield 1\n  return x + 1\ng = f()\nnext(g)\ntry: g.send(4)\nexcept StopIteration: pass\nlist(f())" => "line 4: TypeError: unsupported operand type(s) for +: 'NoneType' and 'int'";
     failed_run: "import asyncio\nasync def f():\n  await asyncio.sleep(0)\n  raise ValueError('no')\nasyncio.run(f())" => "line 5: ValueError: no";
-    no_event_loop: "import asyncio\nasync def f(): pass\nasyncio.create_task(f())" => "line 4: RuntimeError: no running event loop";
+    no_event_loop: "import asyncio\nasync def f(): pass\nc = f()\nc.close()\nasyncio.get_running_loop()" => "line 6: RuntimeError: no running event loop";
     unpack_list_too_short: "def f(a, b): return a\nx = [1]\nf(*x)"
         => "line 4: TypeError: f() missing 1 required positional argument: 'b'";
     unpack_list_too_long: "def f(a, b=1): return a\nx = [1, 2, 3]\nf(*x)"
@@ -455,7 +529,7 @@ runtime_errors! {
         => "line 6: AttributeError: 'A' object has no attribute 'v'";
     method_of_other_subclass: "class A: pass\nclass B(A):\n  def go(self): return 1\nfor x in [B(), A()]:\n  x.go()"
         => "line 6: AttributeError: 'A' object has no attribute 'go'";
-    order_with_none: "class A:\n  def __lt__(self, o): return True\nx = [A(), None]\nprint(x[0] < x[1])"
+    order_with_none: "class A:\n  def __lt__(self, o): return NotImplemented\nx = [A(), None]\nprint(x[0] < x[1])"
         => "line 5: TypeError: '<' not supported between instances of 'A' and 'NoneType'";
     negative_len: "class A:\n  def __len__(self): return -1\nprint(len(A()))"
         => "line 4: ValueError: __len__() should return >= 0";
@@ -539,7 +613,7 @@ runtime_errors! {
     exit_with_text: "raise SystemExit('bye')" => "bye";
     sort_with_none: "class A:\n  def __lt__(self, o): return True\nx = [A(), None]\nx.sort()"
         => "line 5: TypeError: '<' not supported between instances of 'NoneType' and 'A'";
-    sorted_tuples_with_none: "class A:\n  def __lt__(self, o): return True\nx = [(1, None), (1, A())]\nsorted(x)"
+    sorted_tuples_with_none: "class A:\n  def __lt__(self, o): return NotImplemented\nx = [(1, None), (1, A())]\nsorted(x)"
         => "line 5: TypeError: '<' not supported between instances of 'A' and 'NoneType'";
     uncaught_recursion: "def f(n):\n  if n < 0:\n    return 0\n  return 1 + f(n + 1)\ntry:\n  f(0)\nfinally:\n  pass"
         => "line 5: RecursionError: maximum recursion depth exceeded";
@@ -584,29 +658,22 @@ fn error(source: &str) -> String {
 
 #[test]
 fn generator_errors() {
-    assert_eq!(error("async def f():\n  yield 1\n"), "1:1 'yield' in an async function is not supported yet");
+    assert_eq!(error("async def f():\n  yield 1\n  return 2\n"), "3:3 'return' with value in async generator");
+    assert_eq!(error("async def f():\n  yield from [1]\n"), "2:3 'yield from' inside an async function");
+    assert_eq!(error("async def f():\n  yield 1\nfor x in f(): pass\n"), "3:10 only 'async for' can go through an asynchronous generator");
+    assert_eq!(error("def f():\n  return [x async for x in y]\n"), "2:13 'async for' outside an async function");
+    assert_eq!(error("def f():\n  async with x: pass\n"), "2:3 'async with' outside an async function");
+    let run = |body: &str| format!("import asyncio\nasync def f():\n  {body}\nasyncio.run(f())\n");
+    assert_eq!(error(&run("async for x in [1]: pass")), "3:18 'async for' needs an object with __aiter__, not list[int]");
+    assert_eq!(error(&run("await 5")), "3:3 cannot await int");
     assert_eq!(error("next([1])\n"), "1:6 next() needs an iterator, not list[int]; use iter() to get one");
     assert_eq!(error("def f(): yield 1\nprint(len(f()))\n"), "2:7 len() does not support iterator[int] here");
     assert_eq!(error("asyncio.run(5)\n"), "1:1 name 'asyncio' is not defined");
-    assert_eq!(error("import asyncio\nasyncio.run(5)\n"), "2:8 asyncio.run() needs a coroutine, not int");
-    assert!(error("import asyncio\nasyncio.wait_for(1, timeout=2)\n").contains("'asyncio.wait_for' is not supported yet"));
-    let known = "is not supported yet; there are run, create_task, gather and sleep";
-    assert_eq!(error("from asyncio import run, Queue\n"), format!("1:26 'asyncio.Queue' {known}"));
-    assert_eq!(error("from asyncio import *\n"), format!("1:21 'asyncio.*' {known}"));
-    assert_eq!(error("import asyncio as aio\naio.Queue()\n"), format!("2:4 'asyncio.Queue' {known}"));
+    assert_eq!(error("import asyncio\nasyncio.run(5)\n"), "2:8 in this call of a library function: a coroutine was expected, not int");
+    assert!(error("import asyncio\nasyncio.open_connection('a', 1)\n").contains("'asyncio.open_connection' is not supported yet"));
     assert_eq!(error("import asyncio as aio\nasyncio.run(5)\n"), "2:1 name 'asyncio' is not defined");
-    assert_eq!(error("import asyncio as aio\nx = aio\n"), "2:5 'aio' is a module, which can only be used as in 'aio.something'");
+    assert_eq!(error("import asyncio as aio\nprint(aio)\n"), "2:7 'aio' is a module, which can only be used as in 'aio.something'");
     assert_eq!(error("import asyncio as aio\naio.run = 5\n"), "2:1 'asyncio.run' cannot be changed");
-    for value in ["from asyncio import run as go\nf = go\n", "import asyncio\nf = asyncio.run\n"] {
-        assert!(error(value).ends_with("'asyncio.run' can only be called, not used as a value"));
-    }
-    // Names whose meaning changes in a way that the compiler does not see.
-    for clash in ["def run(x): pass\nfrom asyncio import run\n", "run = 5\nimport asyncio as run\n", "from asyncio import run\nprint()\ndef run(x): pass\n",
-        "from asyncio import run\nfrom math import sqrt as run\n", "try:\n  from asyncio import run\nexcept ImportError:\n  run = None\n",
-        "def f(run):\n  from asyncio import run\nf(1)\n",
-        "def f():\n  from asyncio import run\n  from math import sqrt as run\nf()\n", "def f():\n  global run\n  from asyncio import run\nf()\n"] {
-        assert!(error(clash).contains("'run' is imported from 'asyncio' and also something else in this scope"), "{clash}");
-    }
 }
 
 #[test]
@@ -628,6 +695,38 @@ fn function_value_errors() {
         "1:1 no variable 'q' for 'nonlocal' in the functions around this one"
     );
     assert_eq!(error("class A:\n  @len\n  def f(self): pass\n"), "2:4 len() does not support function here");
+}
+
+/// What `__del__` raises goes no further, and it also runs after an error that nothing catches.
+#[test]
+fn errors_and_finalizers() {
+    let class = "class A:\n  def __init__(self, n): self.n = n\n  def __del__(self):\n    print('del', self.n)\n    if self.n == 1: raise ValueError('in del')\n";
+    let source = format!("{class}a = A(1)\ndel a\nprint('on')\ndef f():\n  b = A(2)\n  raise KeyError(3)\nc = A(4)\nf()\n");
+    let (stdout, stderr, code) = run(&source, true);
+    assert_eq!((stdout.as_str(), code), ("del 1\non\ndel 2\ndel 4\n", 1));
+    assert!(stderr.starts_with("Exception ignored in: <function A.__del__ at 0x"), "{stderr}");
+    assert!(stderr.contains("ValueError: in del\nTraceback"), "{stderr}");
+    assert!(stderr.ends_with("KeyError: 3"), "{stderr}");
+}
+
+/// Classes of several calls that still share a variable are no silent mistake.
+#[test]
+fn warnings_about_shared_class_variables() {
+    let warnings = |source: &str| compile_to_ir(source).unwrap().1;
+    let shared = |function: &str, class: &str, variable: &str| {
+        format!("each call of '{function}' makes another class '{function}.<locals>.{class}' in Python, but here they all share its variable '{variable}'; keep it in the objects instead")
+    };
+    let class = "def make(n):\n  class C:\n    tag = n\n    @classmethod\n    def get(cls): return cls.tag\n  return C()\n";
+    assert_eq!(warnings(&format!("{class}a, b = make(1), make(2)\nprint(a.get())\n")), [format!("line 2: {}", shared("make", "C", "tag"))]);
+    assert_eq!(warnings(&format!("{class}for i in range(2): print(make(i).get())\n")), [format!("line 2: {}", shared("make", "C", "tag"))]);
+    // This runs only once.
+    assert!(warnings(&format!("{class}print(make(1).get())\n")).is_empty());
+    // These have variables of their own.
+    let own = "def make(n):\n  class C:\n    tag = n\n    def get(self): return type(self).tag\n  return C()\na, b = make(1), make(2)\nprint(a.get(), b.get())\n";
+    assert!(warnings(own).is_empty());
+    assert_eq!(run(own, true), ("1 2\n".into(), String::new(), 0));
+    let data = "from dataclasses import dataclass\ndef make(n):\n  @dataclass\n  class C:\n    x: int = n\n  return C()\nprint(make(1), make(2))\n";
+    assert_eq!(warnings(data), [format!("line 3: {}", shared("make", "C", "x"))]);
 }
 
 /// Functions that wrap each other need only so many specializations.
@@ -652,7 +751,15 @@ fn class_errors() {
     assert_eq!(error_in("print(1 is 1)"), "4:7 use == to compare int with int");
     assert_eq!(error("class A(B): pass\n"), "1:1 the base class 'B' is not defined before this class");
     assert_eq!(error("a = A()\nclass A: pass\n"), "1:5 'A' is used before it is defined");
-    assert_eq!(error("class A:\n  def __getattribute__(self, n): return 1\n"), "2:3 the special method '__getattribute__' is not supported yet");
+    assert_eq!(error("class A:\n  def __length_hint__(self): return 1\n"), "2:3 the special method '__length_hint__' is not supported yet");
+    let meta = "class M(type):\n  def __new__(mcs, name, bases, space):\n";
+    assert_eq!(error(&format!("{meta}    space.pop('x')\n    return super().__new__(mcs, name, bases, space)\nclass A(metaclass=M): x = 1\n")),
+        "3:10 a metaclass can only change the namespace of a class with 'namespace[\"name\"] = value' in '__new__'");
+    assert_eq!(error(&format!("{meta}    return super().__new__(mcs, name + 'x', bases, space)\nclass A(metaclass=M): pass\n")),
+        "3:19 here, '__new__' can only pass on the name, base classes and namespace that it got");
+    assert_eq!(error("class M(type): pass\nA = M('A', (), {})\n"), "2:5 calling a metaclass to make a class is not supported; use a 'class' statement");
+    assert_eq!(error("class M(type):\n  def __getattr__(cls, name): return 1\nclass A(metaclass=M): pass\n"),
+        "2:3 the special method '__getattr__' of a metaclass is not supported");
     assert_eq!(error("class A:\n  def __str__(self): return 5\nA()\n"), "2:3 'A.__str__' must return str, not int");
     assert_eq!(error("class A:\n  def __eq__(self, o): return True\nd = {A(): 1}\n"),
         "3:6 A cannot be a dict key, because its class defines __eq__ but not __hash__");
@@ -713,19 +820,18 @@ fn path_of_the_file() {
 
 #[test]
 fn vars_and_dir_errors() {
-    let order = |name: &str| format!("the order of the attributes in vars() depends on how the program runs for '{name}' at 1:1; assign them one after the other in __init__");
     let class = "class A:\n  def __init__(self):\n    self.x = 1\n    self.y = 2\na = A()\n";
     assert!(error(&format!("{class}v = vars(a)")).starts_with("6:5 vars() can only be used at once here"));
     assert!(error("vars()").starts_with("1:1 vars() without an argument is not possible"));
     assert!(error("dir()").starts_with("1:1 dir() without an argument is not possible"));
     assert!(error("print(vars(5))").ends_with("vars() argument must have __dict__ attribute, which int has not"));
     // The attribute would come last in Python.
-    assert_eq!(error(&format!("{class}del a.x\na.x = 3\nprint(vars(a))")), format!("8:7 {}", order("A")));
+    assert_eq!(run(&format!("{class}del a.x\na.x = 3\nprint(vars(a))"), true), ("{'y': 2, 'x': 3}\n".into(), String::new(), 0));
     // Other code adds an attribute before __init__ has ended.
     let passed = "class A:\n  def __init__(self):\n    setup(self)\n    self.y = 2\ndef setup(a): a.x = 1\nprint(vars(A()))";
-    assert_eq!(error(passed), format!("6:7 {}", order("A")));
-    let branches = "class A:\n  def __init__(self, n):\n    if n:\n      self.x = 1\n      self.y = 2\n    else:\n      self.y = 1\n      self.x = 2\nprint(vars(A(1)))";
-    assert_eq!(error(branches), format!("9:7 {}", order("A")));
+    assert_eq!(run(passed, true), ("{'x': 1, 'y': 2}\n".into(), String::new(), 0));
+    let branches = "class A:\n  def __init__(self, n):\n    if n:\n      self.x = 1\n      self.y = 2\n    else:\n      self.y = 1\n      self.x = 2\nprint(vars(A(1)), vars(A(0)))";
+    assert_eq!(run(branches, true), ("{'x': 1, 'y': 2} {'y': 1, 'x': 2}\n".into(), String::new(), 0));
     assert_eq!(error("class A:\n  n: int\nprint(dir(A()))"), "3:7 dir() does not support 'A'");
     assert_eq!(error("class A[T]: pass\nprint(dir(A()))"), "2:7 dir() does not support 'A'");
 }
@@ -891,13 +997,19 @@ fn mixed_types_fail_like_in_python() {
     // What no type can do is still found by the compiler.
     assert!(error("x = [1, 'a']\nx[0].nope()\n").contains("nope"));
     assert!(error("x = [1, 'a']\nx[0] @ 2\n").contains("unsupported operand types for @"));
-    // The type of this list would contain itself.
-    assert!(error("def f(n): return [f(n - 1)] if n else 0\nf(3)\n").contains("of its own type"));
+}
+
+/// These are never freed, see `docs/ARCHITECTURE.md`.
+#[test]
+fn containers_in_themselves() {
+    let source = "a = [1]\na.append(a)\nprint(a, a[1][1][0], a == a, a in a)\nd = {'k': 1}\nd['self'] = d\nprint(d)\n";
+    let equal = "b = [1]\nb.append(b)\ntry: print(a == b)\nexcept RecursionError as e: print(e)\n";
+    let output = "[1, [...]] 1 True True\n{'k': 1, 'self': {...}}\nmaximum recursion depth exceeded in comparison\n";
+    assert_eq!(run(&format!("{source}{equal}"), false).0, output);
 }
 
 #[test]
 fn list_type_errors() {
-    assert_eq!(error("x = []\nx.append(x)\n").split(' ').next(), Some("2:10"));
     assert_eq!(error("x = [1]\nx['a'] = 1\n"), "2:3 indices must be int, not str");
     assert_eq!(error("for c in 123:\n  pass\n"), "1:10 cannot iterate over int");
 }
@@ -1138,6 +1250,9 @@ fn leaving_the_program() {
     let (stdout, stderr, code) = run(source, true);
     // Unix only keeps eight bits of the code.
     assert_eq!((stdout.as_str(), stderr.as_str(), code as u8), ("1\n", "bad", 254));
+    // The same after finalizers.
+    let (stdout, _, code) = run(&format!("class A:\n  def __del__(self): print('del')\na = A()\n{source}"), true);
+    assert_eq!((stdout.as_str(), code as u8), ("1\ndel\n", 254));
     assert_eq!(run("import sys\nsys.exit('message')\n", true), ("".into(), "message".into(), 1));
     // Files that are still open are written out.
     let source = "import sys\nf = open('a.txt', 'w')\nf.write('text')\nif len(sys.argv) > 5: sys.exit()\nf = open('b.txt', 'w')\nprint(open('a.txt').read())\n";
@@ -1150,7 +1265,7 @@ fn import_errors() {
     assert_eq!(error("import math\nmath.pi = 3\n"), "2:1 'math.pi' cannot be changed");
     assert_eq!(error("import math\nmath.foo(1)\n"), "2:5 'math.foo' is not supported yet, or does not exist");
     assert_eq!(error("from math import foo\n"), "1:18 'math.foo' is not supported yet, or does not exist");
-    assert_eq!(error("import math\nx = math\n"), "2:5 'math' is a module, which can only be used as in 'math.something'");
+    assert_eq!(error("import math\nx = [math]\n"), "2:6 'math' is a module, which can only be used as in 'math.something'");
     assert_eq!(error("import math\nmath.sqrt('a')\n"), "2:11 this must be float, not str");
     assert_eq!(error("import random\nrandom.choices('ab', 3)\n"), "2:7 in this call of a library function: cannot iterate over int");
     assert_eq!(error("import random\nrandom.sample('ab', 2, [1, 1])\n"), "2:7 'sample' takes 2 argument(s), got 3");
@@ -1169,7 +1284,6 @@ fn import_clash_errors() {
     for (source, name) in [
         // A module is no value
         ("import sys\nif len(sys.argv) > 5:\n  import math as sqrt\nprint(sqrt(4))\n", "sqrt"),
-        ("def f(x):\n  if x:\n    class run: pass\n  else:\n    from asyncio import run\n  run()\nf(1)\n", "run"),
         // A base class must be known
         ("import sys\nif len(sys.argv) > 5:\n  class A: pass\nelse:\n  class A: pass\nclass B(A): pass\n", "A"),
         // A builtin up to the import
@@ -1325,7 +1439,7 @@ fn json_limits() {
     assert_eq!(error("data['x'] = {1}"), "3:1 cannot put set[int] into a dict[str, JSON value or None]");
     let message = "4:9 a dict from JSON has strings as keys, but this is used as dict[int or str, JSON value or None]; copy it with a loop";
     assert_eq!(error("if isinstance(data, dict):\n    d = data\n    d[5] = 1"), message);
-    assert_eq!(error("json.loads('1', parse_float=str)"), "3:29 'loads' has no parameter 'parse_float'");
+    assert_eq!(error("json.loads('1', parse_flot=str)"), "3:28 'loads' has no parameter 'parse_flot'");
     let (_, message, code) = run(&format!("{load}json.loads('[nothing]')"), true);
     assert_eq!((short(&message).as_str(), code), ("line 3: json.JSONDecodeError: Expecting value: line 1 column 2 (char 1)", 1));
     let (_, message, code) = run(&format!("{load}data[5] = 1"), true);

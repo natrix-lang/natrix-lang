@@ -248,7 +248,7 @@ impl Walker<'_> {
                 field.default = Some(if is_constant(&value) {
                     Default::Constant(value)
                 } else {
-                    let hidden = format!("_dataclass_default_{}_{}", place.unique, field.name);
+                    let hidden = format!("{DEFAULT}{}_{}", place.unique, field.name);
                     rest.push(Stmt { kind: StmtKind::Assign { name: hidden.clone(), annotation: Some(field.annotation.clone()), value }, pos });
                     Default::Variable(hidden)
                 });

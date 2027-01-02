@@ -145,24 +145,24 @@ def _stream(given):
         return given.fileno() + 10
 
 
-def _decoded(data, like):
+def _decoded(data, like, encoding, errors):
     if isinstance(like, str):
-        return data.decode().replace("\r\n", "\n").replace("\r", "\n")
+        return data.decode(encoding or "utf-8", errors or "strict").replace("\r\n", "\n").replace("\r", "\n")
     else:
         return data
 
 
-def _encoded(data):
+def _encoded(data, encoding, errors):
     if isinstance(data, str):
-        return (data.replace("\n", "\r\n") if _WINDOWS else data).encode()
+        return (data.replace("\n", "\r\n") if _WINDOWS else data).encode(encoding or "utf-8", errors or "strict")
     else:
         return bytes(data)
 
 
-def _file(process, which, mode, like):
-    number = __process_file(process, which)
+def _file(process, which, mode, like, encoding, errors):
+    number = __process_file(process, which, encoding or "utf-8", errors or "strict")
     if isinstance(like, str):
-        return _TextIOWrapper(number, number, mode, "utf-8")
+        return _TextIOWrapper(number, number, mode, encoding or "utf-8", errors or "strict")
     else:
         return _BinaryFile(number, number, mode + "b")
 
@@ -182,8 +182,8 @@ class Popen:
             raise NotImplementedError("natrix does not support the arguments executable, preexec_fn, start_new_session and process_group")
         if user is not None or group is not None or umask != -1:
             raise NotImplementedError("natrix does not support the arguments user, group and umask")
-        if encoding is not None and encoding.lower().replace("_", "-") not in ("utf-8", "utf8"):
-            raise NotImplementedError("natrix only supports the encoding utf-8 here")
+        self._encoding = encoding
+        self._problems = errors
         _check_kind(text or universal_newlines, _like)
         self.args = args
         self.returncode: int | None = None
@@ -219,9 +219,9 @@ class Popen:
         self._errors = _stream(stderr)
         self._number = __process_start(words, command, folder, variables, env is not None, self._input, self._output, self._errors)
         self.pid = __process_number(self._number)
-        self.stdin = _file(self._number, 0, "w", _like) if self._input == 1 else None
-        self.stdout = _file(self._number, 1, "r", _like) if self._output == 1 else None
-        self.stderr = _file(self._number, 2, "r", _like) if self._errors == 1 else None
+        self.stdin = _file(self._number, 0, "w", _like, encoding, errors) if self._input == 1 else None
+        self.stdout = _file(self._number, 1, "r", _like, encoding, errors) if self._output == 1 else None
+        self.stderr = _file(self._number, 2, "r", _like, encoding, errors) if self._errors == 1 else None
         self._like = _like
 
     def _done(self, code):
@@ -250,7 +250,7 @@ class Popen:
             __process_return(self._number, 1, self.stdout._handle)
         if self.stderr is not None:
             __process_return(self._number, 2, self.stderr._handle)
-        data = b"" if input is None else _encoded(input)
+        data = b"" if input is None else _encoded(input, self._encoding, self._problems)
         if not __process_talk(self._number, data, input is not None, -1.0 if timeout is None else float(timeout)):
             raise TimeoutExpired(self.args, timeout)
         self.wait()
@@ -258,8 +258,8 @@ class Popen:
 
     def communicate(self, input=None, timeout=None):
         data, problems = self._talk(input, timeout)
-        return (_decoded(data, self._like) if self._output == 1 else None,
-                _decoded(problems, self._like) if self._errors == 1 else None)
+        return (_decoded(data, self._like, self._encoding, self._problems) if self._output == 1 else None,
+                _decoded(problems, self._like, self._encoding, self._problems) if self._errors == 1 else None)
 
     def send_signal(self, signal):
         if self.poll() is None:
@@ -310,10 +310,10 @@ def run(args, bufsize=-1, executable=None, stdin=None, stdout=None, stderr=None,
     except TimeoutExpired:
         process.kill()
         data, other = process._talk(None, None)
-        raise TimeoutExpired(args, timeout, _decoded(data, _like) if out == 1 else None,
-                             _decoded(other, _like) if err == 1 else None) from None
-    found = _decoded(data, _like) if out == 1 else None
-    problems = _decoded(other, _like) if err == 1 else None
+        raise TimeoutExpired(args, timeout, _decoded(data, _like, encoding, errors) if out == 1 else None,
+                             _decoded(other, _like, encoding, errors) if err == 1 else None) from None
+    found = _decoded(data, _like, encoding, errors) if out == 1 else None
+    problems = _decoded(other, _like, encoding, errors) if err == 1 else None
     code = process.wait()
     if check and code:
         raise CalledProcessError(code, args, found, problems)
@@ -348,11 +348,11 @@ def check_output(args, *, stdin=None, stderr=None, shell=False, cwd=None, env=No
 
 
 def getstatusoutput(cmd, *, encoding=None, errors=None):
-    found = run(cmd, shell=True, text=True, stdout=PIPE, stderr=STDOUT, _like="")
+    found = run(cmd, shell=True, text=True, stdout=PIPE, stderr=STDOUT, encoding=encoding, errors=errors, _like="")
     text = found.stdout
     assert text is not None
     return found.returncode, text[:-1] if text[-1:] == "\n" else text
 
 
 def getoutput(cmd, *, encoding=None, errors=None):
-    return getstatusoutput(cmd)[1]
+    return getstatusoutput(cmd, encoding=encoding, errors=errors)[1]

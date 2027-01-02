@@ -1,0 +1,21 @@
+1 2 3 
+exit None
+exit None
+2 -1
+5 11
+[[0, 0, 0], [0, 1, 2], [0, 2, 4]]
+3
+v 0
+v 1
+v 2
+[0, 2]
+lookup 1
+f True False
+CancelledError 1
+timeout TimeoutError()
+True
+rescheduled True
+OSError mine
+3
+1
+[]

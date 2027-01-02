@@ -9,8 +9,9 @@
 //! Library modules are small Python files too, see `src/library`. They call
 //! functions of the runtime, whose names start with two underscores.
 
+use crate::powers;
 use crate::copies::{is_copied, original, Copies};
-use crate::error::{err, unversioned, CompileError, Pos, Result, ASYNCIO, BYTEARRAY, LIBRARY_FILES, LINE_BITS, LOCALS, MEMORYVIEW, MODULE_MARK, RANGE, SLICE, VERSION_MARK};
+use crate::error::{err, unversioned, CompileError, Pos, Result, BYTEARRAY, LIBRARY_FILES, LINE_BITS, LOCALS, MEMORYVIEW, MODULE_MARK, RANGE, SLICE, VERSION_MARK};
 use crate::lexer::{self, token::{Token, TokenKind}};
 use crate::formats;
 use crate::dispatch;
@@ -18,6 +19,7 @@ use crate::enum_calls;
 use crate::getters;
 use crate::made_classes::{self, Registry};
 use crate::missing;
+use crate::module_names;
 use crate::named_tuples;
 use crate::parser::{self, ast::*, matching};
 use crate::patterns::{self, Texts};
@@ -41,6 +43,7 @@ const LIBRARY: &[(&str, &str)] = &[
     ("_range", include_str!("library/_range.py")),
     ("abc", include_str!("library/abc.py")),
     ("argparse", include_str!("library/argparse.py")),
+    ("asyncio", include_str!("library/asyncio.py")),
     ("base64", include_str!("library/base64.py")),
     ("binascii", include_str!("library/binascii.py")),
     ("bisect", include_str!("library/bisect.py")),
@@ -57,9 +60,11 @@ const LIBRARY: &[(&str, &str)] = &[
     ("fnmatch", include_str!("library/fnmatch.py")),
     ("fractions", include_str!("library/fractions.py")),
     ("functools", include_str!("library/functools.py")),
+    ("gc", include_str!("library/gc.py")),
     ("glob", include_str!("library/glob.py")),
     ("hashlib", include_str!("library/hashlib.py")),
     ("heapq", include_str!("library/heapq.py")),
+    ("importlib", include_str!("library/importlib.py")),
     ("io", include_str!("library/io.py")),
     ("itertools", include_str!("library/itertools.py")),
     ("json", include_str!("library/json.py")),
@@ -87,6 +92,8 @@ const LIBRARY: &[(&str, &str)] = &[
     ("unittest", include_str!("library/unittest.py")),
     ("uuid", include_str!("library/uuid.py")),
     ("warnings", include_str!("library/warnings.py")),
+    ("weakref", include_str!("library/weakref.py")),
+    ("zoneinfo", include_str!("library/zoneinfo.py")),
 ];
 
 /// Modules that a compiled program cannot have, and why.
@@ -113,6 +120,7 @@ const DICT_CLASSES: &[(&str, usize)] = &[("Counter¦collections", 0), ("OrderedD
 /// Builtins that accept unpacked arguments, and the functions of `_builtins` that
 /// take their place. Those without one need exactly one value.
 const UNPACKING: &[(&str, Option<&str>)] = &[
+    ("str", Some("_str_values")),
     ("pow", Some("_pow_values")),
     ("divmod", Some("_divmod_values")),
     ("sum", Some("_sum_values")),
@@ -210,16 +218,8 @@ enum Binding {
     Name(String),
     /// The module `typing`.
     Typing,
-    /// The module `asyncio`, for which there is no file.
-    Asyncio,
     /// One of several things, which only the running program knows.
     Unclear,
-}
-
-impl Binding {
-    fn is_asyncio(&self) -> bool {
-        matches!(self, Binding::Asyncio) || matches!(self, Binding::Name(name) if name.ends_with(ASYNCIO))
-    }
 }
 
 struct Unit {
@@ -311,6 +311,7 @@ pub fn load(sources: &mut Sources, copies: &Copies) -> Result<Module> {
     loader.prepare_inner(main, &mut body)?;
     loader.place(main, &mut body);
     loader.finish_calls(&mut body);
+    powers::expand(&mut body);
     Ok(Module { body })
 }
 
@@ -321,14 +322,6 @@ fn unclear<T>(name: &str, pos: Pos) -> Result<T> {
 
 fn is_public(name: &str) -> bool {
     !name.starts_with('_')
-}
-
-/// Rejects what `asyncio` does not have here.
-pub(crate) fn check_asyncio_name(name: &str, pos: Pos) -> Result<()> {
-    match name {
-        "run" | "create_task" | "gather" | "sleep" => Ok(()),
-        _ => err(pos, format!("'asyncio.{name}' is not supported yet; there are run, create_task, gather and sleep")),
-    }
 }
 
 /// Collects the names that functions and classes declare as `global`.
@@ -445,6 +438,9 @@ impl Loader<'_> {
         }
 
         typing::strip(&mut body);
+        if !library {
+            module_names::expand(&mut body);
+        }
         named_tuples::expand(&mut body)?;
         if !library {
             dispatch::expand(&mut body)?;
@@ -513,9 +509,6 @@ impl Loader<'_> {
             (*definitions, *variables) = globals(&body);
             *known = types;
         }
-        if imports.iter().any(|(_, binding, _)| binding.is_asyncio()) {
-            self.check_asyncio(unit, &body, HashMap::new())?;
-        }
         // What a module assigns itself is a variable, also if a function or class is
         // imported with that name.
         let copied = imports.into_iter().filter_map(|(name, _, copied)| copied.then_some(name));
@@ -558,6 +551,9 @@ impl Loader<'_> {
         self.units[unit].types = types;
         let mut registry = std::mem::take(&mut self.registry);
         let made = made_classes::expand(&mut body, &mut registry, &|name, place| {
+            if name == named_tuples::DATACLASS {
+                return Some(name.into());
+            }
             let (first, rest) = name.split_once('.').map_or((name, None), |(first, rest)| (first, Some(rest)));
             match flow.at(first, place).map(|meanings| found(&meanings, false)) {
                 Some(Found::One(Binding::Name(full))) => Some(rest.map_or(full.clone(), |rest| format!("{full}.{rest}"))),
@@ -688,7 +684,7 @@ impl Loader<'_> {
     fn meanings(&mut self, unit: usize, body: &[Stmt], variables: &HashSet<String>, out: &mut rebinding::Imports<Binding>) -> Result<()> {
         for stmt in body {
             let names = self.imported(unit, stmt)?.into_iter().map(|(name, binding, copied)| {
-                let is_own = copied || matches!(binding, Binding::Name(_)) && !binding.is_asyncio() && variables.contains(&name);
+                let is_own = copied || matches!(binding, Binding::Name(_)) && variables.contains(&name);
                 (name, if is_own { Meaning::Own } else { Meaning::Is(binding) })
             });
             let names: Vec<_> = names.collect();
@@ -697,48 +693,6 @@ impl Loader<'_> {
             }
             for block in stmt.parts().1 {
                 self.meanings(unit, block, variables, out)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// A name has one meaning in a whole scope: its own variable or function, or else the
-    /// last import. Rejects scopes where that is wrong for something from `asyncio`.
-    /// `known` has the parameters; imported names have a binding.
-    fn check_asyncio(&mut self, unit: usize, body: &[Stmt], mut known: HashMap<String, Option<Binding>>) -> Result<()> {
-        // Imports from `asyncio` that something may have used already. A function of
-        // that name would count from the start.
-        let mut used = HashSet::new();
-        for stmt in body {
-            let clash = |name: &str| {
-                err(stmt.pos, format!("'{name}' is imported from 'asyncio' and also something else in this scope; give one of them another name"))
-            };
-            let block = std::slice::from_ref(stmt);
-            let mut own = HashSet::new();
-            defined(block, &mut own);
-            if let Some(name) = own.intersection(&used).next() {
-                return clash(name);
-            }
-            assigned_names(block, &mut own);
-            global_names(block, &mut own);
-            declared(block, &mut own);
-            known.extend(own.into_iter().map(|name| (name, None)));
-            for (name, binding, _) in self.load_imports(unit, block)? {
-                let is_asyncio = binding.is_asyncio();
-                let new = Some(binding);
-                match known.get(&name) {
-                    Some(old) if *old != new && (is_asyncio || old.as_ref().is_some_and(Binding::is_asyncio)) => return clash(&name),
-                    _ => known.insert(name, new),
-                };
-            }
-            let runs = match &stmt.kind {
-                StmtKind::Import(_) | StmtKind::ImportFrom { .. } => false,
-                StmtKind::FunctionDef(def) => !def.decorators.is_empty() || def.params.iter().any(|param| param.default.is_some()),
-                _ => true,
-            };
-            if runs {
-                let from_asyncio = known.iter().filter(|(_, binding)| binding.as_ref().is_some_and(Binding::is_asyncio));
-                used.extend(from_asyncio.map(|(name, _)| name.clone()));
             }
         }
         Ok(())
@@ -823,7 +777,7 @@ impl Loader<'_> {
     /// Whether there is a module, which does not have to be loaded for that.
     fn exists(&self, name: &str) -> bool {
         let mut parts = name.split('.');
-        if TYPING.contains(&name) || name == "asyncio" {
+        if TYPING.contains(&name) {
             return true;
         }
         let is_file = |name: &str| {
@@ -875,12 +829,8 @@ impl Loader<'_> {
                     return Ok(None);
                 }
                 for (at, item) in names.iter().enumerate() {
-                    let exists = if full == "asyncio" {
-                        check_asyncio_name(&item.name, item.pos).is_ok()
-                    } else {
-                        let source = self.find(&full, stmt.pos)?;
-                        self.units[source].package && self.exists(&format!("{full}.{}", item.name)) || self.member(source, &item.name, item.pos).is_ok()
-                    };
+                    let found = self.find(&full, stmt.pos)?;
+                    let exists = self.units[found].package && self.exists(&format!("{full}.{}", item.name)) || self.member(found, &item.name, item.pos).is_ok();
                     if exists {
                         continue;
                     }
@@ -949,6 +899,9 @@ impl Loader<'_> {
         // `re.error` is an older name of the class.
         let is_old = name == "error" && self.units[unit].library && self.units[unit].name == "re";
         let name = if is_old { "PatternError" } else { name };
+        if name == "TimeoutError" && self.units[unit].library && self.units[unit].name == "asyncio" {
+            return Ok(Binding::Name(name.into()));
+        }
         if let Some(binding) = self.units[unit].imports.get(name) {
             return Ok(binding.clone());
         }
@@ -977,10 +930,6 @@ impl Loader<'_> {
         match &stmt.kind {
             StmtKind::Import(names) => {
                 for ImportedName { name, alias, pos } in names {
-                    if name == "asyncio" {
-                        found.push((alias.clone().unwrap_or(name.clone()), Binding::Asyncio, false));
-                        continue;
-                    }
                     if TYPING.contains(&name.as_str()) && (alias.is_some() || !name.contains('.')) {
                         found.push((alias.clone().unwrap_or(name.clone()), Binding::Typing, false));
                         continue;
@@ -998,12 +947,6 @@ impl Loader<'_> {
             StmtKind::ImportFrom { level: 0, module, names } if TYPING.contains(&module.as_str()) => {
                 for ImportedName { name, alias, .. } in names {
                     found.push((alias.clone().unwrap_or(name.clone()), Binding::Name(name.clone()), false));
-                }
-            }
-            StmtKind::ImportFrom { level: 0, module, names } if module == "asyncio" => {
-                for ImportedName { name, alias, pos } in names {
-                    check_asyncio_name(name, *pos)?;
-                    found.push((alias.clone().unwrap_or(name.clone()), Binding::Name(format!("{name}{ASYNCIO}")), false));
                 }
             }
             StmtKind::ImportFrom { level, module, names } => {
@@ -1472,7 +1415,7 @@ enum Found {
 /// `is_unsure` says whether it matters that the name can also have no meaning.
 fn found(meanings: &[Meaning<Binding>], is_unsure: bool) -> Found {
     // Functions and classes. The names of `typing` have no mark.
-    let is_value = |binding: &Binding| matches!(binding, Binding::Name(name) if name.contains([MODULE_MARK, VERSION_MARK])) && !binding.is_asyncio();
+    let is_value = |binding: &Binding| matches!(binding, Binding::Name(name) if name.contains([MODULE_MARK, VERSION_MARK]));
     let is_definition = |binding: &Binding| matches!(binding, Binding::Name(name) if name.contains(VERSION_MARK));
     let known: Vec<_> = meanings.iter().filter(|meaning| **meaning != Meaning::Unbound).collect();
     match known[..] {
@@ -1791,7 +1734,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
             None | Some(Binding::Name(_)) => Ok(None),
             Some(Binding::Unclear) => unclear(name, pos),
             Some(Binding::Typing) => Ok(Some(name.into())),
-            Some(Binding::Asyncio) => Ok(Some(format!("{name}{ASYNCIO}"))),
             Some(Binding::Module(unit)) if name == "__name__" => Ok(Some(format!("'{}", self.loader.units[unit].name))),
             Some(Binding::Module(unit)) => match self.loader.member(unit, name, pos)? {
                 Binding::Name(mut name) => {
@@ -1843,9 +1785,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
     fn copies(&mut self, stmt: &Stmt) -> Result<Vec<Stmt>> {
         let mut out = Vec::new();
         for (name, binding, copied) in self.loader.imported(self.unit, stmt)? {
-            if binding.is_asyncio() {
-                continue;
-            }
             if binding == Binding::Unclear {
                 return unclear(&name, stmt.pos);
             }
@@ -1890,6 +1829,27 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 if self.loader.is_global(0, function) {
                     keywords.insert(0, (argument.into(), name(self.loader.mangled(0, function))));
                 }
+            }
+        }
+        if let Some(name @ ("loads" | "load" | "dumps" | "dump")) = function.strip_suffix(&format!("{MODULE_MARK}json")) {
+            let is_none = |value: &Expr| value.kind == ExprKind::None;
+            keywords.retain(|(option, value)| option != "cls" || !is_none(value));
+            const HOOKS: &[&str] = &["object_hook", "object_pairs_hook", "parse_float", "parse_int", "parse_constant", "strict", "**"];
+            let ending = match keywords.iter().any(|(option, _)| option == "cls") {
+                true => "class",
+                false if name.starts_with("load") && keywords.iter().any(|(option, _)| HOOKS.contains(&option.as_str())) => "with",
+                false => "",
+            };
+            if !ending.is_empty() {
+                *function = format!("_{name}_{ending}{MODULE_MARK}json");
+            }
+        }
+        if *function == format!("gather{MODULE_MARK}asyncio") {
+            // Only with this option, exceptions can be among the results.
+            match &keywords[..] {
+                [(name, Expr { kind: ExprKind::Bool(false), .. })] if name == "return_exceptions" => keywords.clear(),
+                [(name, _)] if name == "return_exceptions" => *function = format!("_gather_all{MODULE_MARK}asyncio"),
+                _ => {}
             }
         }
         let name = original(function).unwrap_or(function);
@@ -2119,7 +2079,7 @@ impl<'l, 'a> Resolver<'l, 'a> {
                             kept.push(target);
                             continue;
                         }
-                        if matches!(before, Some(Binding::Module(_) | Binding::Typing | Binding::Asyncio)) {
+                        if matches!(before, Some(Binding::Module(_) | Binding::Typing)) {
                             continue;
                         }
                         if let (Some(Binding::Name(full)), true) = (before, self.is_changing(name)) {
@@ -2138,6 +2098,17 @@ impl<'l, 'a> Resolver<'l, 'a> {
             }
             StmtKind::Unpack { target, value } => {
                 self.expr(value)?;
+                if let ExprKind::Await(inner) = &mut value.kind {
+                    if let ExprKind::Call { function, args, .. } = &mut inner.kind {
+                        let is_gather = ["gather", "_gather_all"].iter().any(|name| *function == format!("{name}{MODULE_MARK}asyncio"));
+                        if is_gather && !args.iter().any(|arg| matches!(arg.kind, ExprKind::Starred(_))) {
+                            *function = function.replace(MODULE_MARK, &format!("_tuple{MODULE_MARK}"));
+                            if !function.starts_with('_') {
+                                function.insert(0, '_');
+                            }
+                        }
+                    }
+                }
                 self.target(target)?;
             }
             StmtKind::For { target, iterable, body, else_body } => {
@@ -2210,7 +2181,10 @@ impl<'l, 'a> Resolver<'l, 'a> {
         let mut done = def.decorators.iter_mut().chain(def.options.iter_mut().map(|(_, value)| value)).try_for_each(|e| self.expr(e));
         for (base, pos) in &mut def.bases {
             let no_variables = std::mem::replace(&mut self.no_variables, true);
-            done = done.and_then(|()| self.dotted(base, *pos));
+            let prefix = if base.starts_with(METACLASS) { METACLASS } else { "" };
+            let mut class = base[prefix.len()..].to_string();
+            done = done.and_then(|()| self.dotted(&mut class, *pos));
+            *base = format!("{prefix}{class}");
             self.no_variables = no_variables;
         }
         self.scopes.pop();
@@ -2270,9 +2244,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
             }
         }
         let member = self.member(object, name, pos)?;
-        if let Some(function) = member.as_ref().and_then(|member| member.strip_suffix(ASYNCIO)) {
-            return err(pos, format!("'asyncio.{function}' cannot be changed"));
-        }
         if let (Some(name), Some(assigned)) = (&member, self.assigned.last_mut()) {
             assigned.push(name.clone());
         }
@@ -2302,10 +2273,6 @@ impl<'l, 'a> Resolver<'l, 'a> {
         for param in &mut def.params {
             param.default.iter_mut().try_for_each(|e| self.expr(e))?;
             param.annotation.iter_mut().for_each(|a| self.annotation(a));
-        }
-        if self.loader.load_imports(self.unit, &def.body)?.iter().any(|(_, binding, _)| binding.is_asyncio()) {
-            let params = def.params.iter().map(|param| (param.name.clone(), None)).collect();
-            self.loader.check_asyncio(self.unit, &def.body, params)?;
         }
         let mut names: HashSet<String> = def.params.iter().map(|param| param.name.clone()).collect();
         assigned_names(&def.body, &mut names);
@@ -2685,6 +2652,22 @@ impl<'l, 'a> Resolver<'l, 'a> {
                 let Some(Expr { kind: ExprKind::Starred(rows), .. }) = args.pop() else { unreachable!("checked before") };
                 expr.kind = call("_zip_rows", vec![*rows]);
             }
+            ExprKind::Call { function, args, keywords } if is_builtin(function, "zip") && matches!(&args[..], [Expr { kind: ExprKind::Starred(_), .. }]) && matches!(&keywords[..], [(name, _)] if name == "strict") => {
+                let Some(Expr { kind: ExprKind::Starred(rows), .. }) = args.pop() else { unreachable!("checked before") };
+                let strict = keywords.remove(0).1;
+                expr.kind = call("_zip_rows_strict", vec![*rows, strict]);
+            }
+            ExprKind::Call { function, args, keywords } if is_builtin(function, "zip") && is_plain(args) && matches!(&keywords[..], [(name, _)] if name == "strict") => {
+                match (args.len(), &keywords[0].1.kind) {
+                    (0 | 1, _) | (_, ExprKind::Bool(false)) => keywords.clear(),
+                    (2 | 3, _) => {
+                        let name = if args.len() == 2 { "_zip_two" } else { "_zip_three" };
+                        args.extend(keywords.pop().map(|(_, strict)| strict));
+                        expr.kind = call(name, std::mem::take(args));
+                    }
+                    _ => {}
+                }
+            }
             ExprKind::Call { function, args, keywords } if is_builtin(function, "object") && args.is_empty() && keywords.is_empty() => {
                 expr.kind = ExprKind::Call { function: format!("object{MODULE_MARK}_object"), args: Vec::new(), keywords: Vec::new() };
             }
@@ -2861,6 +2844,15 @@ impl<'l, 'a> Resolver<'l, 'a> {
             ExprKind::Name(name) if name == "__name__" && self.unit != 0 && !self.is_defined(name) => {
                 expr.kind = ExprKind::Str(self.loader.units[self.unit].name.clone());
             }
+            ExprKind::Name(name) if name == "__main_folder__" && self.loader.units[self.unit].library => {
+                let path = PathBuf::from(&self.loader.sources.file(0).path);
+                let whole = std::path::absolute(&path).unwrap_or(path);
+                expr.kind = ExprKind::Str(whole.parent().map_or(String::new(), |folder| folder.to_string_lossy().into_owned()));
+            }
+            ExprKind::Name(name) if name == "__module_names__" && self.loader.units[self.unit].library => {
+                let names = self.loader.units.iter().map(|unit| &unit.name).filter(|name| !name.is_empty());
+                expr.kind = ExprKind::List(names.map(|name| Expr { kind: ExprKind::Str(name.clone()), pos }).collect());
+            }
             ExprKind::Name(name) if name == "__file__" && !self.is_defined(name) => {
                 let path = PathBuf::from(&self.loader.sources.file(pos.file()).path);
                 let whole = std::path::absolute(&path).unwrap_or(path);
@@ -2956,7 +2948,15 @@ impl<'l, 'a> Resolver<'l, 'a> {
             | ExprKind::Starred(e)
             | ExprKind::SetOf(e)
             | ExprKind::YieldFrom(e)
-            | ExprKind::Await(e) => self.expr(e)?,
+            | ExprKind::Async(e) => self.expr(e)?,
+            ExprKind::Await(e) => {
+                self.expr(e)?;
+                if let ExprKind::Call { function, args, keywords } = &mut e.kind {
+                    if *function == format!("sleep{MODULE_MARK}asyncio") && args.len() == 1 && keywords.is_empty() && !matches!(args[0].kind, ExprKind::Starred(_)) {
+                        *function = format!("_sleep{MODULE_MARK}asyncio");
+                    }
+                }
+            }
             ExprKind::Yield(value) => value.iter_mut().try_for_each(|e| self.expr(e))?,
             ExprKind::Binary { left, right, .. }
             | ExprKind::Logical { left, right, .. }

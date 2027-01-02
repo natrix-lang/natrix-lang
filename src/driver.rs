@@ -3,7 +3,7 @@
 use crate::copies::Copies;
 use crate::error::{CompileError, Result};
 use crate::modules::{self, Sources};
-use crate::{codegen, ir, python, runtime, semantic};
+use crate::{codegen, ir, linker, python, runtime, semantic};
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
@@ -87,12 +87,31 @@ pub fn build_module(path: &Path, text: &str, output: &Path, sources: &mut Source
     Ok(notes.chain(warnings).collect())
 }
 
-/// Links the program's object file with the runtime. `rustc` does the linking,
-/// because it knows the right linker and system libraries.
+/// Links the program's object file with the runtime. Where there is no finished runtime
+/// yet, `rustc` does it, because it knows the right linker and system libraries.
 fn link(object: &[u8], output: &Path, check: bool) -> std::result::Result<(), String> {
+    if let Some(ready) = linker::READY {
+        let program = linker::link(&ready, object, check).map_err(|e| format!("linking failed: {e}"))?;
+        return write_program(output, &program).map_err(|e| format!("cannot write '{}': {e}", output.display()));
+    }
     let dir = TempDir::new().map_err(|e| format!("cannot create a temporary directory: {e}"))?;
     let library = runtime_library(&dir.0, check, false)?;
     link_with(&dir.0, object, &library, "fn main() { runtime::start() }", output, "bin")
+}
+
+fn write_program(output: &Path, program: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        // A program that is running cannot be changed, only replaced.
+        if output.is_file() {
+            std::fs::remove_file(output)?;
+        }
+        std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o777).open(output)?.write_all(program)
+    }
+    #[cfg(not(unix))]
+    std::fs::write(output, program)
 }
 
 /// Links an object file, the runtime and a program or library in Rust.

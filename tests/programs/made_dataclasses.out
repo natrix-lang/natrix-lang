@@ -1,0 +1,2 @@
+Point(x=1, y=2, z=5, tags=[]) 8 {'x': 1, 'y': 2, 'z': 5, 'tags': []} True
+Child(a=1, b='s') True True

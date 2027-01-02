@@ -28,6 +28,7 @@ pub fn parse(tokens: &[Token]) -> Result<Module> {
         in_function: false,
         can_yield: false,
         in_async: false,
+        in_await: false,
     };
     let mut body = Vec::new();
     while !parser.at(&TokenKind::Eof) {
@@ -55,6 +56,8 @@ struct Parser<'a> {
     can_yield: bool,
     /// Whether it is an `async` one.
     in_async: bool,
+    /// Whether it is a method `__await__`, where `yield from` is the same as `await`.
+    in_await: bool,
 }
 
 impl Parser<'_> {
@@ -135,12 +138,15 @@ impl Parser<'_> {
                 let (body, else_body) = self.loop_blocks()?;
                 StmtKind::While { condition, body, else_body }
             }
-            TokenKind::For => {
+            TokenKind::For => self.for_statement(None)?,
+            TokenKind::Async if self.tokens.get(self.index + 1).is_some_and(|next| matches!(next.kind, TokenKind::For | TokenKind::With)) => {
                 self.advance();
-                let target = self.loop_target()?;
-                let iterable = self.expression_list()?;
-                let (body, else_body) = self.loop_blocks()?;
-                StmtKind::For { target, iterable, body, else_body }
+                if self.at(&TokenKind::For) {
+                    self.for_statement(Some(pos))?
+                } else {
+                    self.advance();
+                    self.with_statement(Some(pos))?
+                }
             }
             TokenKind::Def | TokenKind::Async => self.function(Vec::new())?,
             TokenKind::At => self.decorated()?,
@@ -148,7 +154,7 @@ impl Parser<'_> {
             TokenKind::Try => self.try_statement()?,
             TokenKind::With => {
                 self.advance();
-                self.with_statement()?
+                self.with_statement(None)?
             }
             TokenKind::Indent => return err(pos, "unexpected indent"),
             _ => return if self.match_statement(out)? { Ok(()) } else { self.simple_line(out) },
@@ -482,12 +488,31 @@ impl Parser<'_> {
     }
 
     /// Parses the clauses of a comprehension.
+    fn at_clause(&self) -> bool {
+        let next = self.tokens.get(self.index + 1).map(|token| &token.kind);
+        self.at(&TokenKind::For) || self.at(&TokenKind::Async) && next == Some(&TokenKind::For)
+    }
+
+    /// Marks what follows `async for` or `async with`.
+    fn waiting(&self, value: Expr, word: &str, pos: Pos) -> Result<Expr> {
+        if !self.in_async {
+            return err(pos, format!("'async {word}' outside an async function"));
+        }
+        Ok(Expr { pos: value.pos, kind: ExprKind::Async(Box::new(value)) })
+    }
+
     fn clauses(&mut self) -> Result<Vec<Clause>> {
         let mut clauses = Vec::new();
-        while self.eat(&TokenKind::For) {
+        while self.at_clause() {
+            let start = self.pos();
+            let is_async = self.eat(&TokenKind::Async);
+            self.expect(&TokenKind::For)?;
             let target = self.loop_target()?;
             only_names(&target)?;
-            let iterable = self.or_expression()?;
+            let mut iterable = self.or_expression()?;
+            if is_async {
+                iterable = self.waiting(iterable, "for", start)?;
+            }
             let mut conditions = Vec::new();
             while self.eat(&TokenKind::If) {
                 let condition = self.or_expression()?;
@@ -570,8 +595,20 @@ impl Parser<'_> {
         Ok(StmtKind::Try { body, handlers, else_body, finally_body })
     }
 
-    /// Parses what follows `with`.
-    fn with_statement(&mut self) -> Result<StmtKind> {
+    /// Parses a loop from `for` on. `waits` has the position of an `async` before it.
+    fn for_statement(&mut self, waits: Option<Pos>) -> Result<StmtKind> {
+        self.advance();
+        let target = self.loop_target()?;
+        let mut iterable = self.expression_list()?;
+        if let Some(pos) = waits {
+            iterable = self.waiting(iterable, "for", pos)?;
+        }
+        let (body, else_body) = self.loop_blocks()?;
+        Ok(StmtKind::For { target, iterable, body, else_body })
+    }
+
+    /// Parses what follows `with`. `waits` has the position of an `async` before it.
+    fn with_statement(&mut self, waits: Option<Pos>) -> Result<StmtKind> {
         // Parentheses can enclose all managers, or be part of the first one.
         let start = self.index;
         let mut managers = Vec::new();
@@ -584,6 +621,10 @@ impl Parser<'_> {
         if managers.is_empty() {
             self.index = start;
             managers = self.managers(&TokenKind::Colon)?;
+        }
+        if let Some(pos) = waits {
+            let mark = |(manager, target)| Ok((self.waiting(manager, "with", pos)?, target));
+            managers = managers.into_iter().map(mark).collect::<Result<_>>()?;
         }
         let mut body = self.block()?;
         let (manager, target) = managers.remove(0);
@@ -718,9 +759,6 @@ impl Parser<'_> {
             return err(self.pos(), "a method must be directly in the body of its class, not in a block there");
         }
         let is_async = self.eat(&TokenKind::Async);
-        if is_async && matches!(self.kind(), TokenKind::For | TokenKind::With) {
-            return err(self.pos(), format!("'async {}' is not supported yet", if self.at(&TokenKind::For) { "for" } else { "with" }));
-        }
         self.expect(&TokenKind::Def)?;
         let name = self.identifier()?;
         let outer_params = self.type_params.len();
@@ -735,11 +773,15 @@ impl Parser<'_> {
         let outer = (self.in_function, self.loops, self.can_yield, self.in_async);
         (self.in_function, self.loops, self.can_yield, self.in_async) = (true, 0, true, is_async);
         let around = std::mem::replace(&mut self.params, params.iter().map(|param| param.name.clone()).collect());
+        let in_await = std::mem::replace(&mut self.in_await, name == "__await__" && !is_async);
         let body = self.block();
+        let is_await = std::mem::replace(&mut self.in_await, in_await);
         self.type_params.truncate(outer_params);
         self.params = around;
         (self.in_function, self.loops, self.can_yield, self.in_async) = outer;
-        Ok(StmtKind::FunctionDef(FunctionDef { name, params, body: body?, is_async, decorators }))
+        let mut def = FunctionDef { name, params, body: body?, is_async, decorators };
+        def.is_async |= is_await && def.has(ExprKind::is_await);
+        Ok(StmtKind::FunctionDef(def))
     }
 
     /// Parses `[T, *Ts, **P]` after the name of a definition, and returns the names.
@@ -1161,7 +1203,7 @@ impl Parser<'_> {
             if star {
                 value = Expr { kind: ExprKind::Starred(Box::new(value)), pos };
             }
-            if self.at(&TokenKind::For) {
+            if self.at_clause() {
                 if star {
                     return err(self.pos(), "put parentheses around this generator expression");
                 }
@@ -1182,7 +1224,7 @@ impl Parser<'_> {
                     return err(pos, format!("keyword argument '{name}' is repeated"));
                 }
                 keywords.push((name, self.expression()?));
-            } else if keywords.is_empty() {
+            } else if keywords.is_empty() || star && !keywords.iter().any(|(name, _)| name == "**") {
                 args.push(value);
             } else {
                 return err(pos, "positional argument follows keyword argument");
@@ -1276,7 +1318,7 @@ impl Parser<'_> {
         let mut items = Vec::new();
         while !self.at(&TokenKind::RightBracket) {
             items.push(self.starred(|p| p.named_expression())?);
-            if self.at(&TokenKind::For) && items.len() == 1 && !matches!(items[0].kind, ExprKind::Starred(_)) {
+            if self.at_clause() && items.len() == 1 && !matches!(items[0].kind, ExprKind::Starred(_)) {
                 let element = Box::new(items.remove(0));
                 let clauses = self.clauses()?;
                 no_yield(&element, &clauses)?;
@@ -1294,7 +1336,7 @@ impl Parser<'_> {
     /// Parses the rest of a set after its first item.
     fn set_display(&mut self, first: Expr, pos: Pos) -> Result<Expr> {
         let mut items = vec![first];
-        if self.at(&TokenKind::For) {
+        if self.at_clause() {
             let element = Box::new(items.remove(0));
             let clauses = self.clauses()?;
             self.expect(&TokenKind::RightBrace)?;
@@ -1334,7 +1376,7 @@ impl Parser<'_> {
             let key = first.take().map_or_else(|| self.expression(), Ok)?;
             self.expect(&TokenKind::Colon)?;
             let value = self.expression()?;
-            if self.at(&TokenKind::For) && items.is_empty() {
+            if self.at_clause() && items.is_empty() {
                 let clauses = self.clauses()?;
                 no_yield(&key, &clauses)?;
                 no_yield(&value, &clauses)?;
@@ -1373,7 +1415,7 @@ impl Parser<'_> {
                 } else {
                     self.items(|p| p.named_expression())?
                 };
-                if self.at(&TokenKind::For) {
+                if self.at_clause() {
                     if matches!(inner.kind, ExprKind::Tuple(_)) && self.tokens[self.index - 1].kind != TokenKind::RightParen {
                         return err(inner.pos, "put parentheses around the tuple");
                     }

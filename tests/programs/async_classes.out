@@ -1,0 +1,18 @@
+run base
+run child+base
+0 0 True
+1 1 True
+2 2 True
+['0', '1'] False
+Job(id=0, payload='', tries=1, log=[])
+Job(id=1, payload='p', tries=1, log=[])
+Job(id=2, payload='pp', tries=2, log=['try 1'])
+Job(id=3, payload='ppp', tries=3, log=['try 1', 'try 2'])
+abca
+base
+BASE 3 False
+lam
+a [0, 1]
+b [0, 1]
+[[0]]
+True
