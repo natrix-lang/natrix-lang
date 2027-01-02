@@ -238,6 +238,7 @@ fn sha3_block(state: &mut [u64], block: &[u8]) {
 }
 
 /// The order in which the rounds of BLAKE2 use the words of a block.
+#[cfg(not(target_arch = "aarch64"))]
 const BLAKE2_ORDER: [[usize; 16]; 10] = [
     [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
     [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
@@ -253,6 +254,7 @@ const BLAKE2_ORDER: [[usize; 16]; 10] = [
 
 /// BLAKE2b and BLAKE2s differ like the two kinds of SHA-2. The last of the nine words
 /// of the state is the number of bytes so far.
+#[cfg(not(target_arch = "aarch64"))]
 macro_rules! blake2 {
     ($name:ident, $word:ty, [$($round:literal)*], $start:expr, $turns:expr) => {
         #[inline(always)]
@@ -305,8 +307,143 @@ macro_rules! blake2 {
     };
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 blake2!(blake2b_block, u64, [0 1 2 3 4 5 6 7 8 9 10 11], |root| root, [32, 24, 16, 63]);
+#[cfg(not(target_arch = "aarch64"))]
 blake2!(blake2s_block, u32, [0 1 2 3 4 5 6 7 8 9], |root| (root >> 32) as u32, [16, 12, 8, 7]);
+
+/// The same as `blake2b_block` and `blake2s_block`, for ARM processors. The compiler runs out
+/// of registers there and keeps some of the 16 words in memory. Here, they are always in the
+/// registers 0 to 15, and only the words of the block are loaded.
+#[cfg(target_arch = "aarch64")]
+macro_rules! blake2_by_hand {
+    ($name:ident, $r:literal, $size:literal, [$t1:literal $t2:literal $t3:literal $t4:literal], $([$($word:literal)*])*) => {
+        fn $name(state: &mut [u64], block: &[u8], bytes: u64, is_last: bool) {
+            assert!(state.len() == 9 && block.len() == if $size == "8" { 128 } else { 64 });
+            state[8] += bytes;
+            let mut second = [0u64; 8];
+            let shift = if $size == "8" { 0 } else { 32 };
+            for i in 0..8 {
+                second[i] = SHA2_START[i] >> shift;
+            }
+            if shift == 0 {
+                second[4] ^= state[8];
+            } else {
+                second[4] ^= state[8] & 0xffff_ffff;
+                second[5] ^= state[8] >> 32;
+            }
+            if is_last {
+                second[6] ^= u64::MAX >> shift;
+            }
+            // Half of `mixed` above, for four groups of words at once. `b` is ready last, so
+            // it is added last.
+            macro_rules! half {
+                ($one:literal $two:literal $d1:literal $d2:literal $d3:literal $d4:literal $b1:literal $b2:literal $b3:literal $b4:literal $c1:literal $c2:literal $c3:literal $c4:literal; $m1:literal $m2:literal $m3:literal $m4:literal) => {
+                    concat!(
+                        "ldr ", $r, "16, [x23, #", $size, "*", $m1, "]\n ldr ", $r, "17, [x23, #", $size, "*", $m2, "]\n",
+                        "ldr ", $r, "20, [x23, #", $size, "*", $m3, "]\n ldr ", $r, "21, [x23, #", $size, "*", $m4, "]\n",
+                        half!(add "0", "16"), half!(add "1", "17"), half!(add "2", "20"), half!(add "3", "21"),
+                        half!(add "0", $b1), half!(add "1", $b2), half!(add "2", $b3), half!(add "3", $b4),
+                        half!(turn $d1, "0", $one), half!(turn $d2, "1", $one), half!(turn $d3, "2", $one), half!(turn $d4, "3", $one),
+                        half!(add $c1, $d1), half!(add $c2, $d2), half!(add $c3, $d3), half!(add $c4, $d4),
+                        half!(turn $b1, $c1, $two), half!(turn $b2, $c2, $two), half!(turn $b3, $c3, $two), half!(turn $b4, $c4, $two),
+                    )
+                };
+                (add $to:literal, $other:literal) => { concat!("add ", $r, $to, ", ", $r, $to, ", ", $r, $other, "\n") };
+                (turn $to:literal, $other:literal, $by:literal) => {
+                    concat!("eor ", $r, $to, ", ", $r, $to, ", ", $r, $other, "\n ror ", $r, $to, ", ", $r, $to, ", #", $by, "\n")
+                };
+            }
+            macro_rules! round {
+                ($m0:literal $m1:literal $m2:literal $m3:literal $m4:literal $m5:literal $m6:literal $m7:literal $m8:literal $m9:literal $m10:literal $m11:literal $m12:literal $m13:literal $m14:literal $m15:literal) => {
+                    concat!(
+                        // First the columns, then the diagonals
+                        half!($t1 $t2 "12" "13" "14" "15" "4" "5" "6" "7" "8" "9" "10" "11"; $m0 $m2 $m4 $m6),
+                        half!($t3 $t4 "12" "13" "14" "15" "4" "5" "6" "7" "8" "9" "10" "11"; $m1 $m3 $m5 $m7),
+                        half!($t1 $t2 "15" "12" "13" "14" "5" "6" "7" "4" "10" "11" "8" "9"; $m8 $m10 $m12 $m14),
+                        half!($t3 $t4 "15" "12" "13" "14" "5" "6" "7" "4" "10" "11" "8" "9"; $m9 $m11 $m13 $m15),
+                    )
+                };
+            }
+            // SAFETY: this reads a block and `second`, and writes the first 8 words of `state`.
+            // All registers that it changes are listed.
+            unsafe {
+                std::arch::asm!(
+                    "ldp x0, x1, [x22]",
+                    "ldp x2, x3, [x22, #16]",
+                    "ldp x4, x5, [x22, #32]",
+                    "ldp x6, x7, [x22, #48]",
+                    "ldp x8, x9, [x24]",
+                    "ldp x10, x11, [x24, #16]",
+                    "ldp x12, x13, [x24, #32]",
+                    "ldp x14, x15, [x24, #48]",
+                    $(round!($($word)*),)*
+                    // Both halves go into the state.
+                    "eor x0, x0, x8",
+                    "eor x1, x1, x9",
+                    "eor x2, x2, x10",
+                    "eor x3, x3, x11",
+                    "eor x4, x4, x12",
+                    "eor x5, x5, x13",
+                    "eor x6, x6, x14",
+                    "eor x7, x7, x15",
+                    "ldp x8, x9, [x22]",
+                    "ldp x10, x11, [x22, #16]",
+                    "ldp x12, x13, [x22, #32]",
+                    "ldp x14, x15, [x22, #48]",
+                    "eor x0, x0, x8",
+                    "eor x1, x1, x9",
+                    "eor x2, x2, x10",
+                    "eor x3, x3, x11",
+                    "eor x4, x4, x12",
+                    "eor x5, x5, x13",
+                    "eor x6, x6, x14",
+                    "eor x7, x7, x15",
+                    "stp x0, x1, [x22]",
+                    "stp x2, x3, [x22, #16]",
+                    "stp x4, x5, [x22, #32]",
+                    "stp x6, x7, [x22, #48]",
+                    in("x22") state.as_mut_ptr(), in("x23") block.as_ptr(), in("x24") second.as_ptr(),
+                    out("x0") _, out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+                    out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+                    out("x16") _, out("x17") _, out("x20") _, out("x21") _,
+                    options(nostack),
+                );
+            }
+        }
+    };
+}
+
+// The words of the block in each round are those of `BLAKE2_ORDER`.
+#[cfg(target_arch = "aarch64")]
+blake2_by_hand!(blake2b_block, "x", "8", ["32" "24" "16" "63"],
+        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]
+        [14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3]
+        [11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4]
+        [7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8]
+        [9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13]
+        [2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9]
+        [12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11]
+        [13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10]
+        [6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5]
+        [10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0]
+        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]
+        [14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3]
+);
+#[cfg(target_arch = "aarch64")]
+blake2_by_hand!(blake2s_block, "w", "4", ["16" "12" "8" "7"],
+        [0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15]
+        [14 10 4 8 9 15 13 6 1 12 0 2 11 7 5 3]
+        [11 8 12 0 5 2 15 13 10 14 3 6 7 1 9 4]
+        [7 9 3 1 13 12 11 14 2 6 5 10 4 0 15 8]
+        [9 0 5 7 2 4 10 15 14 1 11 12 6 8 3 13]
+        [2 12 6 10 0 11 8 3 4 13 7 5 15 14 1 9]
+        [12 5 1 15 14 13 4 10 0 7 6 3 9 2 8 11]
+        [13 11 7 14 12 1 3 9 5 0 15 4 8 6 2 10]
+        [6 15 14 9 11 3 0 8 12 2 13 7 1 4 10 5]
+        [10 2 8 4 7 6 1 5 15 11 9 14 3 12 13 0]
+);
+
 
 fn add_blocks(number: i64, state: &mut [u64], data: &[u8]) {
     #[cfg(target_arch = "x86_64")]
