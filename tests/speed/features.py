@@ -509,11 +509,11 @@ def normal_dist():
 
 
 def blake2_hash():
-    return int(hashlib.blake2b(BYTES * 20).hexdigest()[:8], 16)
+    return sum([int(hashlib.blake2b(BYTES * 20).hexdigest()[:8], 16) for _ in range(10)])
 
 
 def shake_hash():
-    return int(hashlib.shake_128(BYTES * 20).hexdigest(4), 16)
+    return sum([int(hashlib.shake_128(BYTES * 20).hexdigest(4), 16) for _ in range(10)])
 
 
 def mixed_number_keys():

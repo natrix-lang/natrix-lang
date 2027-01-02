@@ -332,25 +332,19 @@ fn add_blocks(number: i64, state: &mut [u64], data: &[u8]) {
     #[cfg(target_arch = "aarch64")]
     if let (Algorithm::Sha3 | Algorithm::Shake, block, _) = algorithm(number) {
         if std::arch::is_aarch64_feature_detected!("sha3") {
-            return unsafe { data.chunks_exact(block).for_each(|block| sha3_block_quickly(state, block)) };
+            return unsafe { sha3_blocks_quickly(state, data, block) };
         }
     }
     add_blocks_with(number, state, data);
 }
 
-/// Does the same as `sha3_block` with the instructions that ARM processors have for it.
-/// Each word is in the lower half of a register; the upper half has the same.
+/// Does the same as `sha3_block` for all blocks, with the instructions that ARM processors
+/// have for it. Each word is in both halves of a register. All of them stay in registers
+/// from the first block to the last one, so no index may depend on a variable.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,sha3")]
-unsafe fn sha3_block_quickly(state: &mut [u64], block: &[u8]) {
+unsafe fn sha3_blocks_quickly(state: &mut [u64], data: &[u8], block: usize) {
     use std::arch::aarch64::*;
-    for (word, bytes) in state.iter_mut().zip(block.chunks_exact(8)) {
-        *word ^= u64::from_le_bytes(bytes.try_into().unwrap());
-    }
-    let mut a = [vdupq_n_u64(0); 25];
-    for (word, old) in a.iter_mut().zip(&*state) {
-        *word = vdupq_n_u64(*old);
-    }
     macro_rules! sum {
         ($a:ident, $x:literal) => { veor3q_u64(veor3q_u64($a[$x], $a[$x + 5], $a[$x + 10]), $a[$x + 15], $a[$x + 20]) };
     }
@@ -365,12 +359,35 @@ unsafe fn sha3_block_quickly(state: &mut [u64], block: &[u8]) {
         // The last one is inverted.
         ($x:ident, $y:ident, $z:ident) => { vbcaxq_u64($x, $z, $y) };
     }
+    macro_rules! all {
+        ($($i:literal)*) => { [$(vdupq_n_u64(state[$i])),*] };
+    }
+    let mut a = all!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24);
     let mut next = a;
-    for keys in KECCAK_KEYS.chunks_exact(2) {
-        keccak_round!(a, next, sum, turned, moved, mixed);
-        next[0] = veorq_u64(next[0], vdupq_n_u64(keys[0]));
-        keccak_round!(next, a, sum, turned, moved, mixed);
-        a[0] = veorq_u64(a[0], vdupq_n_u64(keys[1]));
+    for block in data.chunks_exact(block) {
+        macro_rules! add {
+            ($($i:literal)*) => { $(a[$i] = veorq_u64(a[$i], vdupq_n_u64(block.as_ptr().add(8 * $i).cast::<u64>().read_unaligned()));)* };
+        }
+        // The sizes of blocks are 9, 13, 17, 18, and 21 words.
+        add!(0 1 2 3 4 5 6 7 8);
+        if block.len() >= 104 {
+            add!(9 10 11 12);
+        }
+        if block.len() >= 136 {
+            add!(13 14 15 16);
+        }
+        if block.len() >= 144 {
+            add!(17);
+        }
+        if block.len() >= 168 {
+            add!(18 19 20);
+        }
+        for keys in KECCAK_KEYS.chunks_exact(2) {
+            keccak_round!(a, next, sum, turned, moved, mixed);
+            next[0] = veorq_u64(next[0], vdupq_n_u64(keys[0]));
+            keccak_round!(next, a, sum, turned, moved, mixed);
+            a[0] = veorq_u64(a[0], vdupq_n_u64(keys[1]));
+        }
     }
     for (word, new) in state.iter_mut().zip(a) {
         *word = vgetq_lane_u64::<0>(new);
