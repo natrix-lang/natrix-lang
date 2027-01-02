@@ -190,31 +190,27 @@ sha2!(sha256_block, u32, 64, |key| (key >> 32) as u32, [2, 13, 22], [6, 11, 25],
 sha2!(sha512_block, u64, 80, |key| key, [28, 34, 39], [14, 18, 41], [1, 8, 7], [19, 61, 6]);
 
 /// One round of SHA-3 from one array into another. Two rounds after each other can use the
-/// same two arrays in turn, so that nothing has to be copied back. The operations come from
-/// the caller: the sum of five words, a word with another one rotated by 1, a word with
-/// another one and then rotated, and `x ^ (!y & z)`.
+/// same two arrays in turn, so that nothing has to be copied back.
 macro_rules! keccak_round {
-    ($from:ident, $to:ident, $sum:ident, $turned:ident, $moved:ident, $mixed:ident) => {
-        let c0 = $sum!($from, 0);
-        let c1 = $sum!($from, 1);
-        let c2 = $sum!($from, 2);
-        let c3 = $sum!($from, 3);
-        let c4 = $sum!($from, 4);
-        let (d0, d1, d2, d3, d4) = ($turned!(c4, c1), $turned!(c0, c2), $turned!(c1, c3), $turned!(c2, c4), $turned!(c3, c0));
+    ($from:ident, $to:ident) => {
+        let sum = |x: usize| $from[x] ^ $from[x + 5] ^ $from[x + 10] ^ $from[x + 15] ^ $from[x + 20];
+        let (c0, c1, c2, c3, c4) = (sum(0), sum(1), sum(2), sum(3), sum(4));
+        let turned = |x: u64, y: u64| x ^ y.rotate_left(1);
+        let (d0, d1, d2, d3, d4) = (turned(c4, c1), turned(c0, c2), turned(c1, c3), turned(c2, c4), turned(c3, c0));
         // Each word moves to the place of the next one, and is rotated by 1, 3, 6, ...
         // This is a row of the result: where its words come from, and by how much they turn.
         macro_rules! row {
             ($row:literal: $one:literal $by1:literal, $two:literal $by2:literal, $three:literal $by3:literal, $four:literal $by4:literal, $five:literal $by5:literal; $e1:ident $e2:ident $e3:ident $e4:ident $e5:ident) => {
-                let b0 = $moved!($from[$one], $e1, $by1);
-                let b1 = $moved!($from[$two], $e2, $by2);
-                let b2 = $moved!($from[$three], $e3, $by3);
-                let b3 = $moved!($from[$four], $e4, $by4);
-                let b4 = $moved!($from[$five], $e5, $by5);
-                $to[$row] = $mixed!(b0, b1, b2);
-                $to[$row + 1] = $mixed!(b1, b2, b3);
-                $to[$row + 2] = $mixed!(b2, b3, b4);
-                $to[$row + 3] = $mixed!(b3, b4, b0);
-                $to[$row + 4] = $mixed!(b4, b0, b1);
+                let b0 = ($from[$one] ^ $e1).rotate_left($by1);
+                let b1 = ($from[$two] ^ $e2).rotate_left($by2);
+                let b2 = ($from[$three] ^ $e3).rotate_left($by3);
+                let b3 = ($from[$four] ^ $e4).rotate_left($by4);
+                let b4 = ($from[$five] ^ $e5).rotate_left($by5);
+                $to[$row] = b0 ^ !b1 & b2;
+                $to[$row + 1] = b1 ^ !b2 & b3;
+                $to[$row + 2] = b2 ^ !b3 & b4;
+                $to[$row + 3] = b3 ^ !b4 & b0;
+                $to[$row + 4] = b4 ^ !b0 & b1;
             };
         }
         row!(0: 0 0, 6 44, 12 43, 18 21, 24 14; d0 d1 d2 d3 d4);
@@ -230,24 +226,12 @@ fn sha3_block(state: &mut [u64], block: &[u8]) {
     for (word, bytes) in state.iter_mut().zip(block.chunks_exact(8)) {
         *word ^= u64::from_le_bytes(bytes.try_into().unwrap());
     }
-    macro_rules! sum {
-        ($a:ident, $x:literal) => { $a[$x] ^ $a[$x + 5] ^ $a[$x + 10] ^ $a[$x + 15] ^ $a[$x + 20] };
-    }
-    macro_rules! turned {
-        ($x:ident, $y:ident) => { $x ^ $y.rotate_left(1) };
-    }
-    macro_rules! moved {
-        ($x:expr, $y:ident, $by:literal) => { ($x ^ $y).rotate_left($by) };
-    }
-    macro_rules! mixed {
-        ($x:ident, $y:ident, $z:ident) => { $x ^ !$y & $z };
-    }
     let mut a: [u64; 25] = (&*state).try_into().unwrap();
     let mut next = [0; 25];
     for keys in KECCAK_KEYS.chunks_exact(2) {
-        keccak_round!(a, next, sum, turned, moved, mixed);
+        keccak_round!(a, next);
         next[0] ^= keys[0];
-        keccak_round!(next, a, sum, turned, moved, mixed);
+        keccak_round!(next, a);
         a[0] ^= keys[1];
     }
     state.copy_from_slice(&a);
@@ -341,29 +325,17 @@ fn add_blocks(number: i64, state: &mut [u64], data: &[u8]) {
 /// Does the same as `sha3_block` for all blocks, with the instructions that ARM processors
 /// have for it. Each word is in both halves of a register. All of them stay in registers
 /// from the first block to the last one, so no index may depend on a variable.
+///
+/// The compiler needs about 84 instructions for a round and uses memory. These are 67: the
+/// registers are chosen so that each word is back in its own one after every round.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon,sha3")]
 unsafe fn sha3_blocks_quickly(state: &mut [u64], data: &[u8], block: usize) {
     use std::arch::aarch64::*;
-    macro_rules! sum {
-        ($a:ident, $x:literal) => { veor3q_u64(veor3q_u64($a[$x], $a[$x + 5], $a[$x + 10]), $a[$x + 15], $a[$x + 20]) };
-    }
-    macro_rules! turned {
-        ($x:ident, $y:ident) => { vrax1q_u64($x, $y) };
-    }
-    macro_rules! moved {
-        // This rotates to the right.
-        ($x:expr, $y:ident, $by:literal) => { vxarq_u64::<{ (64 - $by) % 64 }>($x, $y) };
-    }
-    macro_rules! mixed {
-        // The last one is inverted.
-        ($x:ident, $y:ident, $z:ident) => { vbcaxq_u64($x, $z, $y) };
-    }
     macro_rules! all {
         ($($i:literal)*) => { [$(vdupq_n_u64(state[$i])),*] };
     }
     let mut a = all!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24);
-    let mut next = a;
     for block in data.chunks_exact(block) {
         macro_rules! add {
             ($($i:literal)*) => { $(a[$i] = veorq_u64(a[$i], vdupq_n_u64(block.as_ptr().add(8 * $i).cast::<u64>().read_unaligned()));)* };
@@ -382,12 +354,92 @@ unsafe fn sha3_blocks_quickly(state: &mut [u64], data: &[u8], block: usize) {
         if block.len() >= 168 {
             add!(18 19 20);
         }
-        for keys in KECCAK_KEYS.chunks_exact(2) {
-            keccak_round!(a, next, sum, turned, moved, mixed);
-            next[0] = veorq_u64(next[0], vdupq_n_u64(keys[0]));
-            keccak_round!(next, a, sum, turned, moved, mixed);
-            a[0] = veorq_u64(a[0], vdupq_n_u64(keys[1]));
-        }
+        // SAFETY: this only reads the keys, and all registers that it changes are listed.
+        std::arch::asm!(
+            "2:",
+            // The sums of the columns
+            "eor3 v25.16b, v0.16b, v5.16b, v10.16b",
+            "eor3 v26.16b, v1.16b, v6.16b, v11.16b",
+            "eor3 v27.16b, v2.16b, v7.16b, v12.16b",
+            "eor3 v28.16b, v3.16b, v8.16b, v13.16b",
+            "eor3 v29.16b, v4.16b, v9.16b, v14.16b",
+            "eor3 v25.16b, v25.16b, v15.16b, v20.16b",
+            "eor3 v26.16b, v26.16b, v16.16b, v21.16b",
+            "eor3 v27.16b, v27.16b, v17.16b, v22.16b",
+            "eor3 v28.16b, v28.16b, v18.16b, v23.16b",
+            "eor3 v29.16b, v29.16b, v19.16b, v24.16b",
+            // The sums of two columns each
+            "rax1 v30.2d, v25.2d, v27.2d",
+            "rax1 v31.2d, v26.2d, v28.2d",
+            "rax1 v27.2d, v27.2d, v29.2d",
+            "rax1 v28.2d, v28.2d, v25.2d",
+            "rax1 v29.2d, v29.2d, v26.2d",
+            // Each word moves to another place, and is rotated.
+            "xar v26.2d, v6.2d, v30.2d, #20",
+            "xar v25.2d, v7.2d, v31.2d, #58",
+            "xar v7.2d, v10.2d, v29.2d, #61",
+            "xar v10.2d, v3.2d, v27.2d, #36",
+            "xar v3.2d, v18.2d, v27.2d, #43",
+            "xar v18.2d, v17.2d, v31.2d, #49",
+            "xar v17.2d, v11.2d, v30.2d, #54",
+            "xar v11.2d, v4.2d, v28.2d, #37",
+            "xar v4.2d, v24.2d, v28.2d, #50",
+            "xar v6.2d, v8.2d, v27.2d, #9",
+            "xar v8.2d, v16.2d, v30.2d, #19",
+            "xar v16.2d, v2.2d, v31.2d, #2",
+            "xar v2.2d, v12.2d, v31.2d, #21",
+            "xar v12.2d, v13.2d, v27.2d, #39",
+            "xar v13.2d, v19.2d, v28.2d, #56",
+            "xar v19.2d, v23.2d, v27.2d, #8",
+            "xar v27.2d, v9.2d, v28.2d, #44",
+            "xar v9.2d, v22.2d, v31.2d, #3",
+            "xar v22.2d, v14.2d, v28.2d, #25",
+            "xar v28.2d, v1.2d, v30.2d, #63",
+            "xar v14.2d, v20.2d, v29.2d, #46",
+            "xar v23.2d, v15.2d, v29.2d, #23",
+            "xar v24.2d, v21.2d, v30.2d, #62",
+            "xar v30.2d, v5.2d, v29.2d, #28",
+            "eor v29.16b, v0.16b, v29.16b",
+            // The rows
+            "bcax v20.16b, v16.16b, v22.16b, v6.16b",
+            "bcax v21.16b, v6.16b, v23.16b, v22.16b",
+            "bcax v22.16b, v22.16b, v24.16b, v23.16b",
+            "bcax v23.16b, v23.16b, v16.16b, v24.16b",
+            "bcax v24.16b, v24.16b, v6.16b, v16.16b",
+            "bcax v5.16b, v10.16b, v7.16b, v27.16b",
+            "bcax v6.16b, v27.16b, v8.16b, v7.16b",
+            "bcax v7.16b, v7.16b, v9.16b, v8.16b",
+            "bcax v8.16b, v8.16b, v10.16b, v9.16b",
+            "bcax v9.16b, v9.16b, v27.16b, v10.16b",
+            "bcax v15.16b, v11.16b, v17.16b, v30.16b",
+            "bcax v16.16b, v30.16b, v18.16b, v17.16b",
+            "bcax v17.16b, v17.16b, v19.16b, v18.16b",
+            "bcax v18.16b, v18.16b, v11.16b, v19.16b",
+            "bcax v19.16b, v19.16b, v30.16b, v11.16b",
+            "bcax v0.16b, v29.16b, v2.16b, v26.16b",
+            "bcax v1.16b, v26.16b, v3.16b, v2.16b",
+            "bcax v2.16b, v2.16b, v4.16b, v3.16b",
+            "bcax v3.16b, v3.16b, v29.16b, v4.16b",
+            "bcax v4.16b, v4.16b, v26.16b, v29.16b",
+            "bcax v10.16b, v28.16b, v12.16b, v25.16b",
+            "bcax v11.16b, v25.16b, v13.16b, v12.16b",
+            "bcax v12.16b, v12.16b, v14.16b, v13.16b",
+            "bcax v13.16b, v13.16b, v28.16b, v14.16b",
+            "bcax v14.16b, v14.16b, v25.16b, v28.16b",
+            "ld1r {{v25.2d}}, [{keys}], #8",
+            "eor v0.16b, v0.16b, v25.16b",
+            "subs {rounds:w}, {rounds:w}, #1",
+            "b.ne 2b",
+            keys = inout(reg) KECCAK_KEYS.as_ptr() => _,
+            rounds = inout(reg) KECCAK_KEYS.len() => _,
+            inout("v0") a[0], inout("v1") a[1], inout("v2") a[2], inout("v3") a[3], inout("v4") a[4],
+            inout("v5") a[5], inout("v6") a[6], inout("v7") a[7], inout("v8") a[8], inout("v9") a[9],
+            inout("v10") a[10], inout("v11") a[11], inout("v12") a[12], inout("v13") a[13], inout("v14") a[14],
+            inout("v15") a[15], inout("v16") a[16], inout("v17") a[17], inout("v18") a[18], inout("v19") a[19],
+            inout("v20") a[20], inout("v21") a[21], inout("v22") a[22], inout("v23") a[23], inout("v24") a[24],
+            out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+            options(readonly, nostack),
+        );
     }
     for (word, new) in state.iter_mut().zip(a) {
         *word = vgetq_lane_u64::<0>(new);
